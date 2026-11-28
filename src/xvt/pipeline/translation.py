@@ -928,18 +928,6 @@ def _qa_and_render_translation(
         raise
 
 
-def _media_data(job: Job) -> dict[str, Any]:
-    if job.config.get("input_kind") == "subtitle":
-        return {}
-    media_path = artifact_path(job, "media_info")
-    return json.loads(media_path.read_text(encoding="utf-8"))
-
-
-def _media_duration_ms(media_data: dict[str, Any]) -> int | None:
-    value = media_data.get("duration_ms")
-    return int(value) if value is not None else None
-
-
 def _render_translated_outputs(
     job: Job,
     translated: list[Cue],

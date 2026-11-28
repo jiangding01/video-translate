@@ -26,9 +26,9 @@
 | L1 | 低 | `workflow.py:470`（`_burn_fingerprint_satisfied`） | `relink-source-media` 只改 `burn_media`，proof 的指纹仍绑旧路径身份，快路径永久失配，此后每次 `status` 都整份哈希 GB 级源媒体（实测 3 次 status 哈希 3 次）。docstring「只在本来就要报失效的分支上多哈希一次」在此状态下不成立 | ○ | 待决策 |
 | L2 | 低 | `pipeline/context.py:93` | `--export-glossary` 的覆盖保护排在报告登记之前，且没把报告路径放进 `extra`：首次运行时骨架路径恰好指向 `artifacts/translation-context.json`，会覆写刚登记的 artifact 并使它失效 | ✅ | 已修（第 2 批） |
 | L3 | 低 | `tests/test_workflow.py:3730`（`AwaitStepsCoverageTest`） | 按字面量去重：某个步骤名在闸门前的早退里出现过一次，闸门内谓词不同的同名 return 就被视为已表态。当前没有发现实际漏判，是守卫自身的缝 | △ | 待决策 |
-| O1 | 优化 | `pipeline/polish.py:186,212` | 两处 `config.translation_policy or translation_policy_from_dict(...)` 就地重造了 `common.resolved_translation_policy` 的回退。今天与唯一实现等价，但 AGENTS 点名该回退必须同口径 | ✅ | 待修 |
-| O2 | 优化 | `pipeline/semantic.py:799` 与 `translate.py:364` | Agent manifest 指纹两份逐字相同。任一份改了编码参数，Agent 响应就会被误判过期 | ✅ | 待修 |
-| O3 | 优化 | `pipeline/translation.py:931,938`、`workflow_config.py:113` | `_media_data`、`_media_duration_ms`、`with_burn_fingerprint` 三个函数全仓（含 tests）零引用 | ✅ | 待修 |
+| O1 | 优化 | `pipeline/polish.py:186,212` | 两处 `config.translation_policy or translation_policy_from_dict(...)` 就地重造了 `common.resolved_translation_policy` 的回退。今天与唯一实现等价，但 AGENTS 点名该回退必须同口径 | ✅ | 已修（第 3 批） |
+| O2 | 优化 | `pipeline/semantic.py:799` 与 `translate.py:364` | Agent manifest 指纹两份逐字相同。任一份改了编码参数，Agent 响应就会被误判过期 | ✅ | 已修（第 3 批） |
+| O3 | 优化 | `pipeline/translation.py:931,938`、`workflow_config.py:113` | `_media_data`、`_media_duration_ms`、`with_burn_fingerprint` 三个函数全仓（含 tests）零引用 | ✅ | 已修（第 3 批） |
 | O4 | 优化 | `cli.py:2814`（`_cmd_apply`） | 116 行，前 80 行是纯路由解析，可拆成独立可测单元 | ✅ | 待决策 |
 | O5 | 优化 | `cli.py` 约 970–1860 行 | 人类可读输出层（`_HumanEventSink` 等约 900 行）可纯搬移成独立模块 | ✅（未经统筹复核） | 待决策 |
 | N1 | 低 | `workflow.py:892`（`_bilingual_ass_satisfied`） | 修 H1 时的 `/check` 顺带发现：`burn=False` 的工作流 Job 跑过原子 `xvt burn --target-font B` 之后，交付的 `bilingual.ass` 是字体 B，`qa-translated.json` 记的却是字体 A。满足度判定只校验 checksum，状态因此自相矛盾。根子在原子 burn 会覆写工作流的交付物，属于产物语义问题，H1 的复用点修法管不到 `burn=False` 的这种情况 | ✅ | 待决策 |

@@ -115,6 +115,12 @@
 
 纯重构，行为零变化：协议快照必须零 diff（AGENTS 修改流程第 8 条），全量 pytest 通过即为验收。不加 CHANGELOG 条目（用户不可见）；发现清单状态改为已修。
 
+### 实施记录
+
+- `/check` 无阻断、问题清单为空：O1 读码确认严格等价（两处调用点函数开头 `config = config or require_workflow_config(job)`，`TranslationPolicy` 无 `__bool__` / `__len__` 恒为真）；O2 两份实现逐字相同；O3 全仓 `rg` 无动态引用。
+- 实际改动 5 个文件（+8 / -34），另由 ruff 清掉随之不用的 `dataclasses.replace` import。
+- 全量 1262 个测试通过，协议快照、import 白名单与事件 golden 零 diff。
+
 ## 方案对抗审查记录
 
 2026-11-28 由一个 Opus agent 只读审查，没有阻断项，提出 3 条应改、2 条建议，主会话逐条核实后全部采纳，已改进上文：
