@@ -401,6 +401,7 @@ legacy proof、媒体 QA、proof 或 fingerprint 无效的 Job 都不具备重�
 - 报告 `layout.resolved_style` 必须等于当前 `render.resolved_style_binding()` 的输出（实际生效的字体与字号）。`style_options` 只记用户的**显式覆盖**，未指定字体时它在两台机器上逐字节相同而真实字体一个是 Hiragino 一个是 Noto，所以单绑它挡不住「macOS 测量、Linux 复用」；这一项绑的是 `font_for_language` 与 `default_target_size` 推导**之后**的值。qa 报告与 ASS 渲染共用同一份推导（`render.resolved_style_binding`），因此报告记下的就是那次测量真正用的样式。引入前的旧报告没有这个键，一律不复用（fail closed）。**残留缺口**：两边都显式指定同名字体时这一项相等、照常复用，而字体文件与版本仍可能不同——那属于绑定字体**文件**身份的范围，当前不覆盖。
 - 报告 `layout.wrap` 必须等于当前绑定的 `{version: 2, max_lines: 2}`（译文超宽的确定性换行规则；`version` 2 自 2026-10-24 把片假名连续段并成一个 token 起，1 是换行刚落地时的按字切）。旧报告没有该键一律不复用、照旧重测重渲：旧 QA 量的是单行，新代码烧出去的可能是两行，复用就是量的与烧的不一致；
 - 本次烧录媒体的时长已知，且全部 cue 都落在时长内。媒体时长没有记进报告，所以这一项不推断而**就地重判**：时长在整份报告里只影响 `outside_media`（error 级）一条，按本次媒体重算一次即可，时长未知（0）时拒绝复用。
+- 第七项：磁盘上的 `bilingual.ass` 文本必须与「按当前 cue、画幅与样式选项现在重渲」的结果**逐字相同**（`render.bilingual_ass_text`，与 `save_bilingual_ass` 同源）。前六项取自报告和当前配置，`bilingual_ass` 本身只过 `valid_artifact_path`，而它只证明「文件与登记的 checksum 一致」——原子 `xvt burn --target-font B` 会用别的字体覆写并**重新登记**它（布局 QA 报告不写盘），重新登记后这一条恒成立，于是报告记的是字体 A、成品却是 B，违反约束 4「不跨字体复用」。这一项直接比对文件内容，不管是谁改的都能挡住；读文件或重渲失败一律不复用。顺带收益：渲染代码升级而 `wrap.version` 没升时，旧 ASS 与新渲染不同，同样拒绝复用。它不改 artifact、报告、事件或 schema，在途报告与人工确认都不失效。
 
 `layout` 块还有**第二个**整块比较的消费点：`pipeline/review.py` 的 `subtitle_review_acknowledgment` 绑定（`record.get("layout") != report.get("layout")`）。因此给 `layout` 加字段会让**在途已确认的 `needs_review`** 失效一次：报告被重算后 layout 与 checksum 都变，用户要对同样的问题重新确认。`resolved_style` 引入（2026-11-01）与 `wrap` v2 引入都走过这一遭，属预期而非回归。
 

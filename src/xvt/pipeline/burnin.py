@@ -34,7 +34,12 @@ from xvt.pipeline.common import (
 from xvt.pipeline.review import complete_qa_stage, review_gate_satisfied
 from xvt.qa import check_subtitles
 from xvt.recovery import atomic_translated_qa_rebuild_command, valid_artifact_path
-from xvt.render import AssStyleOptions, resolved_style_binding, save_bilingual_ass
+from xvt.render import (
+    AssStyleOptions,
+    bilingual_ass_text,
+    resolved_style_binding,
+    save_bilingual_ass,
+)
 from xvt.segment import target_wrap_binding
 from xvt.workflow_config import get_workflow_config
 
@@ -160,7 +165,7 @@ def _reusable_rendered_layout(
 
     为什么可以复用：译文布局 QA 只由 cue 内容、画幅、ASS 样式、译文换行算法、媒体时长
     与术语表六项输入决定（`qa.check_subtitles`），同输入重算逐字相同（确定性报告，无
-    时间戳）。六项逐一有据：
+    时间戳）。复用要成立共有七项绑定，前六项对应这六项输入，第七项绑定 ASS 本身：
 
     - **cue 内容**：`translated` 来自 checksum 有效的 `translated_cues`，而
       `translated_subtitle_qa` / `bilingual_ass` 都在 `downstream_of(TRANSLATED_CUES)`
@@ -181,6 +186,13 @@ def _reusable_rendered_layout(
       的判定与报告里那次不可比。
     - **术语表**：两腿都调 `required_glossary_terms(job)`，同一个 Job 必然同值，
       且该判定与画幅、字体、媒体一概无关。
+    - **磁盘上的 ASS**：前六项全部取自报告与当前配置，`bilingual_ass` 只经过
+      `valid_artifact_path`，它只证明「文件与登记的 checksum 一致」。原子 `xvt burn`
+      不走本判定，却会用本次实参的字体覆写 `artifacts/bilingual.ass` 并重新登记（H1），
+      之后 checksum 恒有效、报告也没变，前六项全部成立而文件已不是渲染腿那一份。所以
+      复用前把磁盘上的文本与 `render.bilingual_ass_text` 按当前 `translated`、画幅与
+      `options` 重渲的结果逐字比较，不等、读不出或渲不出一律不复用。渲染代码升级而
+      `wrap` 版本没升时，这一项同样拒绝复用。
 
     约束 4 不因复用而松动：`_assert_translated_qa_gate` 在本函数之前就已经对**同一份**
     报告跑过 `review_gate_satisfied`（与 `complete_qa_stage` 同口径），`failed` 或未确认
@@ -231,6 +243,21 @@ def _reusable_rendered_layout(
     if not media_info.duration_ms:
         return None
     if any(cue.start_ms < 0 or cue.end_ms > media_info.duration_ms for cue in translated):
+        return None
+    # 第七项：磁盘上的 ASS 必须就是当前配置现在会渲染出的那一份。前六项全部取自报告与
+    # 当前配置，`valid_artifact_path` 只证明文件与登记的 checksum 一致——原子 `xvt burn`
+    # 用别的字体覆写并重新登记 `bilingual.ass` 之后，这一条恒成立（H1）。
+    try:
+        on_disk = ass_path.read_text(encoding="utf-8")
+        expected = bilingual_ass_text(
+            translated,
+            video_width=media_info.width,
+            video_height=media_info.height,
+            options=options,
+        )
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if on_disk != expected:
         return None
     return ass_path
 

@@ -311,14 +311,13 @@ def measure_bilingual_line_widths(
     return measured
 
 
-def save_bilingual_ass(
+def _bilingual_ass_file(
     cues: list[Cue],
-    path: str | Path,
     *,
     video_width: int,
     video_height: int,
-    options: AssStyleOptions = AssStyleOptions(),
-) -> Path:
+    options: AssStyleOptions,
+) -> pysubs2.SSAFile:
     subtitles = _styled_subtitles(
         cues, video_width=video_width, video_height=video_height, options=options
     )
@@ -338,7 +337,38 @@ def save_bilingual_ass(
                 text=text,
             )
         )
+    return subtitles
 
+
+def bilingual_ass_text(
+    cues: list[Cue],
+    *,
+    video_width: int,
+    video_height: int,
+    options: AssStyleOptions = AssStyleOptions(),
+) -> str:
+    """按给定 cue、画幅与样式渲染出的双语 ASS 文本，与 `save_bilingual_ass` 落盘内容同源。
+
+    两者共用 `_bilingual_ass_file`，pysubs2 的 `to_string` 与 `save` 走同一个 `to_file`，
+    输出不带时间戳，因此同输入逐字相同。供烧录腿判定磁盘上的 ASS 是否仍是当前配置的产物。
+    """
+
+    return _bilingual_ass_file(
+        cues, video_width=video_width, video_height=video_height, options=options
+    ).to_string("ass")
+
+
+def save_bilingual_ass(
+    cues: list[Cue],
+    path: str | Path,
+    *,
+    video_width: int,
+    video_height: int,
+    options: AssStyleOptions = AssStyleOptions(),
+) -> Path:
+    subtitles = _bilingual_ass_file(
+        cues, video_width=video_width, video_height=video_height, options=options
+    )
     output_path = Path(path).expanduser()
     if output_path.suffix.casefold() != ".ass":
         raise ValueError("bilingual subtitle output must use the .ass extension")

@@ -1,5 +1,7 @@
+import json
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,7 +9,10 @@ import pysubs2
 
 import xvt.qa
 import xvt.render
+from xvt.job_store import create_job
 from xvt.models import Cue
+from xvt.pipeline.common import load_cues
+from xvt.pipeline.translation import _render_translated_outputs
 from xvt.process import CommandResult
 from xvt.qa import display_width_limit
 from xvt.render import (
@@ -20,6 +25,7 @@ from xvt.render import (
     save_bilingual_ass,
 )
 from xvt.segment import SegmentationConfig
+from xvt.workflow_config import WorkflowConfig, set_workflow_config
 
 
 class ResolvedStyleBindingTest(unittest.TestCase):
@@ -253,6 +259,88 @@ class RenderTest(unittest.TestCase):
                     video_width=1280,
                     video_height=720,
                 )
+
+
+class BilingualAssTextSharesTheRenderLegTest(unittest.TestCase):
+    """烧录腿第七项复用绑定（H1）的前提：渲染腿落盘的 ASS 与按同一输入重渲的文本逐字相同。
+
+    走真实的渲染腿 `_render_translated_outputs`（内存里的 `translated`、workflow 固化的
+    字体），烧录腿那一侧照真实路径从 `translated-cues.json` 经 `load_cues` 读回再调
+    `bilingual_ass_text`，与 `_reusable_rendered_layout` 同样用 `read_text` 读盘比对。
+    这个前提一破，复用会静默失效（每次工作流烧录多一次 libass 测量），这里先红。
+    """
+
+    def test_render_leg_ass_equals_the_text_the_burn_leg_regenerates(self) -> None:
+        # 新符号只在用例内 import：旧代码上本文件其余用例照常可跑，红的只有这一条。
+        from xvt.render import bilingual_ass_text
+
+        cues = [
+            Cue(
+                1,
+                0,
+                1800,
+                "set {\\an8} here",
+                target_text="变量 {x} 的值",
+                source_language="en",
+                target_language="zh-CN",
+            ),
+            Cue(
+                2,
+                2000,
+                5000,
+                "A short {source}",
+                target_text="第一部分的译文内容{x}比较长，第二部分的译文内容{y}同样很长",
+                source_language="en",
+                target_language="zh-CN",
+            ),
+            Cue(
+                3,
+                5200,
+                7000,
+                "Line one\nline two",
+                target_text="第一行\n第二行",
+                source_language="en",
+                target_language="zh-CN",
+            ),
+        ]
+        options = AssStyleOptions(target_font="Target Font", source_font="Source Font")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            job = create_job(str(media), root)
+            set_workflow_config(
+                job,
+                WorkflowConfig(
+                    target_language="zh-CN",
+                    target_font=options.target_font,
+                    source_font=options.source_font,
+                ),
+            )
+            artifacts = root / "jobs" / job.id / "artifacts"
+            artifacts.mkdir(parents=True)
+            translated_path = artifacts / "translated-cues.json"
+            translated_path.write_text(
+                json.dumps([asdict(cue) for cue in cues], ensure_ascii=False), encoding="utf-8"
+            )
+
+            paths = _render_translated_outputs(
+                job, cues, {"width": 1920, "height": 1080}, event_sink=None
+            )
+            ass_path = next(path for path in paths if path.suffix == ".ass")
+            on_disk = ass_path.read_text(encoding="utf-8")
+            regenerated = bilingual_ass_text(
+                load_cues(translated_path),
+                video_width=1920,
+                video_height=1080,
+                options=options,
+            )
+
+        # 输入确实覆盖了转义、超宽换行与 CJK，比较才有分量。
+        self.assertIn(r"\{x\}", on_disk)
+        self.assertIn(r"比较长，\N第二部分", on_disk)
+        self.assertIn("Target Font", on_disk)
+        self.assertEqual(on_disk, regenerated)
 
 
 if __name__ == "__main__":

@@ -13,9 +13,15 @@ from xvt.job_store import create_job, load_job, save_job
 from xvt.media import MediaInfo
 from xvt.models import Artifact, Cue, StageName, StageStatus
 from xvt.pipeline import burn_translated_job, preview_translated_job
-from xvt.pipeline.burnin import _check_render_layout
+from xvt.pipeline.burnin import _check_render_layout, _reusable_rendered_layout
+from xvt.pipeline.common import add_artifact, load_cues
 from xvt.recovery import file_checksum
-from xvt.render import AssStyleOptions, FontGlyphError, resolved_style_binding
+from xvt.render import (
+    AssStyleOptions,
+    FontGlyphError,
+    resolved_style_binding,
+    save_bilingual_ass,
+)
 from xvt.segment import target_wrap_binding
 
 _QA_KIND = "translated_subtitle_qa"
@@ -55,6 +61,26 @@ def _acknowledge_review_issues(job, artifacts: Path, issues: list[list]) -> None
         "acknowledged_issues": issues,
         "acknowledged_at": "2026-01-01T00:00:00+00:00",
     }
+
+
+def _current_resolved_style() -> dict:
+    """烧录腿当前会用的实际字体与字号：`_burn_ready_job` 的 cue、1920x1080、默认选项。"""
+
+    return resolved_style_binding(
+        [
+            Cue(
+                1,
+                0,
+                1000,
+                "Hello",
+                target_text="你好",
+                source_language="en",
+                target_language="zh-CN",
+            )
+        ],
+        video_height=1080,
+        options=AssStyleOptions(),
+    )
 
 
 class BurnPreviewPipelineTest(unittest.TestCase):
@@ -830,6 +856,17 @@ class BurnPreviewPipelineTest(unittest.TestCase):
         ``resolved_style`` 默认由 ``render.resolved_style_binding`` 真算，用的是
         ``_burn_ready_job`` 那条 en → zh-CN 译文 cue：手写字体名会让这份 helper 在
         macOS 与 Linux 上各对一半（CI 两个平台都跑），真算才跟着本机平台走。
+
+        ``bilingual.ass`` 按**当前**烧录腿会用的输入真渲：Job 里登记的
+        ``translated_cues``、``_run_burn`` 的 1920x1080 画幅与默认 ``AssStyleOptions()``，
+        而**不是**本 helper 的报告参数。复用判定的第七项比对磁盘 ASS 与当前配置的重渲
+        结果；桩 ASS 会让它恒判不等，于是每条 ``refuses_*`` 用例都被第七项拦下、删掉
+        自己那一项判定也照样绿。按当前输入真渲，第七项才不会替别的判定拦人。
+
+        默认的 ``resolved_style`` 按**报告**参数推导（真实报告就是这么记的），所以报告
+        画幅或 ``options`` 与当前不同时它也跟着不同，会先被 ``resolved_style`` 那一项拦下。
+        专测画幅或 ``style_options`` 的拒绝用例因此显式传入 ``_current_resolved_style()``。
+        这样每条拒绝用例都只被它自己那一项拦下（逐条变异验证过）。
         """
 
         resolved = options or AssStyleOptions()
@@ -878,8 +915,16 @@ class BurnPreviewPipelineTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        ass_path = artifacts / "bilingual.ass"
-        ass_path.write_text("[Script Info]\n", encoding="utf-8")
+        translated_cues = next(
+            artifact for artifact in job.artifacts if artifact.kind == "translated_cues"
+        )
+        ass_path = save_bilingual_ass(
+            load_cues(Path(translated_cues.path)),
+            artifacts / "bilingual.ass",
+            video_width=1920,
+            video_height=1080,
+            options=AssStyleOptions(),
+        )
         job.artifacts = [
             artifact
             for artifact in job.artifacts
@@ -1000,7 +1045,15 @@ class BurnPreviewPipelineTest(unittest.TestCase):
             media = root / "input.mp4"
             media.write_bytes(b"video")
             job, artifacts = self._burn_ready_job(root, media)
-            self._register_rendered_layout(job, artifacts, video_width=1280, video_height=720)
+            # `resolved_style` 按**当前**画幅与选项推导：否则它随报告画幅变（字号不同），
+            # 被 resolved_style 那一项先拦下，删掉画幅判定这条也照样绿。
+            self._register_rendered_layout(
+                job,
+                artifacts,
+                video_width=1280,
+                video_height=720,
+                resolved_style=_current_resolved_style(),
+            )
             job_file = save_job(job)
 
             result = self._run_burn(job_file, artifacts, media, persist_workflow_qa=True)
@@ -1027,7 +1080,11 @@ class BurnPreviewPipelineTest(unittest.TestCase):
             media.write_bytes(b"video")
             job, artifacts = self._burn_ready_job(root, media)
             self._register_rendered_layout(
-                job, artifacts, options=AssStyleOptions(target_font="Other Font")
+                job,
+                artifacts,
+                options=AssStyleOptions(target_font="Other Font"),
+                # 按当前选项推导，理由同画幅那条：只让 style_options 这一项拦下它。
+                resolved_style=_current_resolved_style(),
             )
             job_file = save_job(job)
 
@@ -1212,6 +1269,57 @@ class BurnPreviewPipelineTest(unittest.TestCase):
 
             self.assertTrue(result.exists())
             measure.assert_called_once()
+
+    def _reusable_layout_after(self, *, overwrite_font: str | None) -> tuple[Path | None, Path]:
+        """渲染腿跑完、报告 measured 且可复用；可选地模拟一次原子 burn 覆写 ASS。
+
+        模拟原子 `xvt burn` 只用它真实走的两步：`save_bilingual_ass` 按本次实参的字体
+        覆写 `bilingual.ass`，`add_artifact` 重新登记（checksum 随之更新、恒有效）。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            job, artifacts = self._burn_ready_job(root, media)
+            _qa_path, ass_path = self._register_rendered_layout(job, artifacts)
+            save_job(job)
+            translated = load_cues(artifacts / "translated-cues.json")
+            if overwrite_font is not None:
+                save_bilingual_ass(
+                    translated,
+                    ass_path,
+                    video_width=1920,
+                    video_height=1080,
+                    options=AssStyleOptions(target_font=overwrite_font),
+                )
+                add_artifact(job, "bilingual_ass", ass_path, None)
+            media_info = MediaInfo(
+                str(media), 2000, 5, "mp4", 1920, 1080, 30.0, "h264", "aac", True, True
+            )
+            return (
+                _reusable_rendered_layout(job, translated, media_info, AssStyleOptions()),
+                ass_path,
+            )
+
+    def test_workflow_burn_refuses_an_ass_overwritten_by_an_atomic_burn(self) -> None:
+        """H1：原子 burn 用别的字体覆写并重新登记 `bilingual.ass` 之后不得复用。
+
+        报告没变、登记的 checksum 也恒有效，前六项全部成立；只有「磁盘上的 ASS 就是
+        当前配置现在会渲染出的那一份」这一项能拦住它，否则烧出去的是字体 B 的字幕，
+        而放行依据的是按字体 A 测的那份布局 QA。
+        """
+
+        reused, _ass_path = self._reusable_layout_after(overwrite_font="Some Other Sans")
+
+        self.assertIsNone(reused)
+
+    def test_workflow_burn_still_reuses_an_untouched_rendered_ass(self) -> None:
+        """负向控制：同样的状态不碰 ASS，复用照常成立。"""
+
+        reused, ass_path = self._reusable_layout_after(overwrite_font=None)
+
+        self.assertEqual(reused, ass_path)
 
     def _burn_ready_job(self, root: Path, media: Path):
         job = create_job(str(media), root)
