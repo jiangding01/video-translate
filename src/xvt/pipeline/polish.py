@@ -18,6 +18,7 @@ from xvt.pipeline.common import (
     load_cues,
     load_user_response_json,
     parse_cue_text_items,
+    resolved_translation_policy,
     set_stage,
     write_json,
 )
@@ -183,9 +184,7 @@ def _build_batches(
         raise ValueError("translation polishing requires checksum-valid source_cues")
     source = load_cues(source_path)
     draft = load_cues(draft_path)
-    policy = config.translation_policy or translation_policy_from_dict(
-        job.config.get("translation_policy")
-    )
+    policy = resolved_translation_policy(job, config)
     return build_polish_batches(
         source,
         draft,
@@ -209,9 +208,7 @@ def _fingerprint(
     draft_path = valid_artifact_path(job, "translation_draft_cues")
     if source_path is None or draft_path is None:
         raise ValueError("translation polish fingerprint requires valid source and draft cues")
-    policy = config.translation_policy or translation_policy_from_dict(
-        job.config.get("translation_policy")
-    )
+    policy = resolved_translation_policy(job, config)
     source_language = _source_language(job, load_cues(source_path))
     payload = {
         "source_cues_checksum": checksum(source_path),

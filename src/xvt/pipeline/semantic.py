@@ -58,6 +58,7 @@ from xvt.translate import (
     SemanticIssue,
     SemanticRepairBatch,
     SemanticReviewBatch,
+    agent_translation_manifest_fingerprint,
     apply_semantic_repairs,
     build_semantic_repair_batches,
     build_semantic_review_batches,
@@ -796,15 +797,6 @@ def run_translation_semantic_review(
         raise
 
 
-def _agent_manifest_fingerprint(payload: dict[str, Any]) -> str:
-    canonical = {key: value for key, value in payload.items() if key != "fingerprint"}
-    return hashlib.sha256(
-        json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-            "utf-8"
-        )
-    ).hexdigest()
-
-
 def prepare_agent_semantic_review(
     job_file: str | Path,
     *,
@@ -857,7 +849,7 @@ def prepare_agent_semantic_review(
         payload["preserved_issues"] = serialized_issues(preserved_issues)
     if fallback_reason:
         payload["fallback_reason"] = fallback_reason
-    payload["fingerprint"] = _agent_manifest_fingerprint(payload)
+    payload["fingerprint"] = agent_translation_manifest_fingerprint(payload)
     filename = (
         _reviewed_report_filename(candidate_path)
         if reviewed_candidate
@@ -942,7 +934,7 @@ def _validated_agent_manifest(
         and data.get("preserved_issues") == expected_preserved
         and data.get("status") == "awaiting_input"
         and isinstance(fingerprint, str)
-        and fingerprint == _agent_manifest_fingerprint(data)
+        and fingerprint == agent_translation_manifest_fingerprint(data)
     ):
         raise ValueError("Agent semantic review manifest is invalid or stale")
     return data, resolved, candidate_path, batches, preserved_issues, review_scope
