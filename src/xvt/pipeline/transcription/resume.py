@@ -36,6 +36,7 @@ from xvt.pipeline.transcription.shared import (
     _render_source_srt,
     _run_source_subtitle_qa,
     _segmentation_config,
+    register_source_cues,
     source_selection_matches,
 )
 from xvt.recovery import valid_artifact_path
@@ -97,8 +98,14 @@ def _finish_resumed_source(
     cues: list[Cue],
     media_info: MediaInfo,
     event_sink: EventSink | None,
+    *,
+    regenerated: bool,
 ) -> Job:
     """登记恢复出的 source cues，补齐源选择登记，再跑源字幕 QA 与源 SRT 渲染。
+
+    ``regenerated`` 由调用方显式声明、刻意不设默认值（漏传直接 ``TypeError``）：
+    读回一份 checksum 有效的源 cue 传 ``False``，从 words 重新分段或对齐传 ``True``
+    （走 ``register_source_cues`` 的失效判定）。函数内没有能区分两者的条件。
 
     QA 段与渲染段的失败归属由局部 ``current_stage`` + 一个 ``except`` 承担，写法与
     ``transcription.local`` 里的姐妹终结函数 ``_finish_subtitle_job`` 同构：这里调用的
@@ -124,7 +131,13 @@ def _finish_resumed_source(
     artifacts_directory = get_job_directory(job) / "artifacts"
     cues_path = artifacts_directory / "source-cues.json"
     write_json(cues_path, [asdict(cue) for cue in cues])
-    add_artifact(job, "source_cues", cues_path, event_sink)
+    if regenerated:
+        register_source_cues(job, cues_path, event_sink)
+    else:
+        # 读回再写：内容来自一份 checksum 有效的源 cue，语义上没有变，不走失效判定。
+        # 按字节比较的话，将来只要改了 Cue 的字段或序列化格式，所有老 Job 都会被
+        # 整片重译、重烧。
+        add_artifact(job, "source_cues", cues_path, event_sink)
     if "source_strategy" in job.config and not source_selection_matches(job):
         candidate = _candidate_from_job(job)
         if candidate is not None and valid_artifact_path(job, "source_candidate_qa") is None:
@@ -195,6 +208,7 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
                 job,
                 load_cues(cues_path),
                 event_sink=event_sink,
+                regenerated=False,
                 record_source_selection=(
                     "source_strategy" in job.config and not source_selection_matches(job)
                 ),
@@ -221,6 +235,8 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
             job,
             cues,
             event_sink=event_sink,
+            # 源 cue 已失效，从 input_subtitles 重新解析：重新生成。
+            regenerated=True,
             record_source_selection="source_strategy" in job.config,
         )
         if event_sink:
@@ -236,7 +252,9 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
 
     cues_path = valid_artifact_path(job, "source_cues")
     if cues_path:
-        return _finish_resumed_source(job, load_cues(cues_path), media_info, event_sink)
+        return _finish_resumed_source(
+            job, load_cues(cues_path), media_info, event_sink, regenerated=False
+        )
 
     if "source_strategy" in job.config:
         # 远程 Job 的 job.input 是 URL，Path(URL) 会把 "https://host" 折叠成
@@ -366,7 +384,7 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
             )
             raise RuntimeError("transcription produced no subtitle cues")
         set_stage(job, StageName.SEGMENT, StageStatus.SUCCEEDED, event_sink)
-    return _finish_resumed_source(job, cues, media_info, event_sink)
+    return _finish_resumed_source(job, cues, media_info, event_sink, regenerated=True)
 
 
 def rebuild_source(

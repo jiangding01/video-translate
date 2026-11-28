@@ -157,7 +157,26 @@
 
 批处理侧 `manual_fix` 记为 `failed` 并保留恢复指令，`batch-continue` 不再每轮重撞同一个失败。**约束 4 不受影响**：只改导航分类与文案，QA 的放行与阻断判定、错误文案与退出码一字未改，强制对齐失败仍然失败。
 
+### 转写腿重新生成出不同的源 cue 时，失效完整下游与用户意图记录
+
+`continue` / `resume` 在源 cue 文件丢失或失效后会重新生成它（从 words 重新分段，或从输入字幕重新解析）。此前新内容登记进来后，旧译文、渲染与烧录成品仍 checksum 有效，`continue` 因此把绑定旧时间轴的译文判为已完成（违反约束 1、7）。
+
+现在重新生成的源 cue 统一经 `pipeline.transcription.shared.register_source_cues` 登记（**唯一**入口）。它拿新内容的 checksum 与旧**登记值**（不是旧文件，触发这条路径的正是旧文件丢失或损坏）比较：
+
+- 没有旧登记（首次转写），或新旧 checksum 相等（同一份 words 的确定性重切）：等同普通登记，什么都不失效。
+- 不等：失效完整的 `downstream_of(SOURCE_CUES)`，外加三项绑定旧源 cue 的用户意图记录（`source_review_revision`、`translation_resegmentation`、`translation_review_revision`）；复位 `TRANSLATE` / `RENDER` / `BURN` / `MEDIA_QA`，清掉烧录指纹。用户输入的 `input_translation_subtitles` 照旧保留。与 `rebuild-source`、重分段同口径。
+
+**单次写盘**：全部改动在内存里完成后只 `save_job` 一次，stage 直接改写而不调 `set_stage`（后者每调一次就写一次盘，会在「已摘掉产物、未复位 stage」之间留下崩溃窗口）。**事件顺序**：落盘之后先发 `artifact_invalidated`，再发新 `source_cues` 的 `artifact_created`；重分段的顺序相反，没有消费方依赖这个顺序。
+
+**读回再写不触发失效**：把一份 checksum 有效的源 cue 读回再写（如只缺 `source_srt`）的路径，内容语义没变，调用方显式传 `regenerated=False`（`_finish_subtitle_job` / `_finish_resumed_source` 的这个参数刻意没有默认值，漏传直接 `TypeError`）。不按字节比较，是因为将来只要改了 `Cue` 字段或序列化格式，所有老 Job 就会被整片重译、重烧。`resume` 单独运行同样触发失效，不只是 `continue`。
+
+**用户可见的行为变化**：API 模式会接着付费重译；Agent 模式停在 `awaiting_input`；做过人工修订的 Job，修订随旧源 cue 一起失效（有 `artifact_invalidated` 留痕）。源 QA 不放行而提前返回时，`source_srt` 等留空，下一次 `continue` 重跑转写腿，这是 fail closed。
+
+**已知残留**（见 [2026-11-28 发现清单](REVIEW_FINDINGS_2026_11_28.md)）：T6——已经被修复前的 bug 弄坏的在途 Job（源 cue 已换新、译文仍是旧时间轴）登记值与文件一致，这条入口发现不了，要在 `status` 里加只读的 `source_cues_checksum` 交叉核对；T7——「失效前先等人工确认」另立，需要转写入口、`recovery`、批处理共用只读谓词。方案见 [源 cue 重新生成失效方案](SOURCE_CUES_REGEN_INVALIDATION_PLAN.md)。
+
 ### 已存译文套不回重建后的源时间轴
+
+> 转写腿在 `continue` / `resume` 中**自己**重新生成出不同源 cue 时的失效范围见上一节「转写腿重新生成出不同的源 cue 时，失效完整下游与用户意图记录」。
 
 端到端 Job 上「补齐译文」这一步不一定调用翻译提供方：`workflow._ensure_translation` 会优先把 Job 内保留的 `input_translation_subtitles` 副本（退而求其次是 `config.workflow.translation_subtitles` 指向的用户原始文件）重新套到当前 `source_cues` 上。`rebuild-source --strategy asr` 换掉源时间轴之后，这份已存译文可能根本套不回去：`map_subtitle_translations` 原地失败（退出码 2），而失败发生在 `set_stage(RUNNING)` **之前**，Job 一个字节都不改。此前恢复计划照旧给 `retryable` + `primary_command=xvt continue JOB`、`alternative_commands` 为空——`continue` 失败后自荐的还是刚失败的那一条，导航零变化，用户没有出口（本仓库第 7 次同类缺陷）。
 

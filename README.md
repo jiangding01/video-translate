@@ -295,7 +295,7 @@ xvt inspect INPUT [--json]
 </details>
 
 <details>
-<summary><code>xvt resume</code>：只恢复转写 checkpoint</summary>
+<summary><code>xvt resume</code>：只恢复转写 checkpoint（重新生成出不同源 cue 时会失效译文与烧录成品）</summary>
 
 ```text
 xvt resume JOB_FILE [--events-jsonl]

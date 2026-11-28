@@ -4,10 +4,11 @@ import os
 import shlex
 import tempfile
 import unittest
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import xvt.batch
 import xvt.pipeline.common
@@ -17,20 +18,24 @@ import xvt.pipeline.transcription
 import xvt.pipeline.translation
 import xvt.workflow
 from xvt.errors import ExitCode, InternalError, UserInputError
-from xvt.events import EventType
+from xvt.events import Event, EventType
 from xvt.job_store import create_job, get_job_directory, get_job_file, load_job, save_job
 from xvt.media import MediaInfo
 from xvt.models import Artifact, Cue, Job, StageName, StageStatus, Transcript, Word
 from xvt.pipeline import (
     TranslationRunResult,
+    acknowledge_subtitle_review,
     apply_agent_semantic_review,
     apply_agent_translation,
     apply_cue_retranslation,
+    apply_source_review_fixes,
     apply_subtitle_translation,
     burn_translated_job,
     cue_retranslation_waiting,
     prepare_agent_semantic_review,
     prepare_agent_translation,
+    prepare_source_review,
+    resume_job,
     retranslate_cues,
     run_local_transcription,
     run_subtitle_transcription,
@@ -38,7 +43,7 @@ from xvt.pipeline import (
     source_review_input_path,
     translation_review_input_path,
 )
-from xvt.pipeline.common import load_cues, required_glossary_terms
+from xvt.pipeline.common import artifact_checksum_for, load_cues, required_glossary_terms
 from xvt.process import CommandResult
 from xvt.qa import check_subtitles
 from xvt.recovery import build_recovery_plan, file_checksum, valid_artifact_path, verify_job
@@ -3505,6 +3510,356 @@ class BilingualAssDeliverableTest(unittest.TestCase):
                 any(artifact.kind == "bilingual_ass" for artifact in job.artifacts),
             )
             self.assertEqual(plan_advance_steps(job, require_workflow_config(job)), ())
+
+
+_ORIGINAL_TRANSCRIPT = Transcript(
+    language="en", engine="mlx", words=(Word("Hello.", 1000, 1800, 0.9),)
+)
+_REGENERATED_TRANSCRIPT = Transcript(
+    language="en", engine="mlx", words=(Word("Goodbye.", 3000, 4350, 0.9),)
+)
+# 单个超宽词：源字幕 QA 判 line_too_wide（review 级），转写腿在 QA 处提前 return。
+_OVERWIDE_WORD = "Pneumonoultramicroscopicsilicovolcanoconiosis" * 2
+_OVERWIDE_TRANSCRIPT = Transcript(
+    language="en", engine="mlx", words=(Word(_OVERWIDE_WORD, 3000, 4350, 0.9),)
+)
+_API_ENV = {"XVT_TRANSLATION_API_KEY": "secret"}
+
+
+class SourceCuesRegenerationInvalidationTest(unittest.TestCase):
+    """T1：转写腿重新生成出**不同**的源 cue 时，旧译文及全部下游必须随之失效。
+
+    旧行为：转写子包登记 ``source_cues`` 只调 ``add_artifact``（只替换登记、不失效），
+    于是丢了 ``source-cues.json`` 与 words 的 Job 重跑 ASR 后，旧时间轴的译文、渲染
+    产物仍 checksum 有效，``continue`` 拿旧译文判 ``completed``（违反约束 1、7）。
+
+    桩只替掉 ASR 与 FFmpeg：转写、登记、stage 推进与翻译收尾全部走真实路径。
+    """
+
+    def _media_info(self, media: Path) -> MediaInfo:
+        return MediaInfo(
+            path=str(media),
+            duration_ms=5000,
+            size_bytes=5,
+            format_name="mp4",
+            width=1920,
+            height=1080,
+            frame_rate=30.0,
+            video_codec="h264",
+            audio_codec="aac",
+            has_video=True,
+            has_audio=True,
+        )
+
+    @staticmethod
+    def _run_ffmpeg(args, **_kwargs):
+        Path(args[-1]).write_bytes(b"audio")
+        return CommandResult(tuple(args), 0, "", "")
+
+    def _asr(self, media: Path, transcribe):
+        """只替掉 ffprobe / ffmpeg / Whisper；``transcribe`` 是 transcribe_audio 的替身。"""
+
+        stack = ExitStack()
+        stack.enter_context(
+            patch(
+                "xvt.pipeline.transcription.local.probe_media",
+                return_value=self._media_info(media),
+            )
+        )
+        stack.enter_context(
+            patch("xvt.pipeline.transcription.local.run_command", side_effect=self._run_ffmpeg)
+        )
+        stack.enter_context(patch("xvt.pipeline.transcription.local.transcribe_audio", transcribe))
+        return stack
+
+    def _translated_job(self, root: Path, *, provider: str = "agent") -> Path:
+        media = root / "input.mp4"
+        media.write_bytes(b"video")
+        with self._asr(media, MagicMock(return_value=_ORIGINAL_TRANSCRIPT)):
+            job = run_local_transcription(media, root)
+        job_file = get_job_file(job)
+        if provider == "agent":
+            set_workflow_config(job, WorkflowConfig(target_language="zh-CN", provider="agent"))
+            save_job(job)
+            prepare_agent_translation(job_file, source_language="en", target_language="zh-CN")
+            response = root / "translation-response.json"
+            response.write_text(
+                json.dumps({"items": [{"id": 1, "text": "你好。"}]}), encoding="utf-8"
+            )
+            apply_agent_translation(job_file, response, target_language="zh-CN")
+        else:
+            set_workflow_config(
+                job,
+                WorkflowConfig(
+                    target_language="zh-CN",
+                    provider="api",
+                    base_url="https://provider.example.com/v1",
+                    model="model-a",
+                ),
+            )
+            save_job(job)
+            with (
+                patch.dict("os.environ", _API_ENV),
+                patch("xvt.pipeline.translation.translate_batch", return_value={1: "你好。"}),
+            ):
+                self.assertEqual(continue_workflow(job_file).status, "completed")
+        job = load_job(job_file)
+        self.assertIsNotNone(valid_artifact_path(job, "translated_cues"))
+        self.assertIsNotNone(valid_artifact_path(job, "bilingual_ass"))
+        return job_file
+
+    @staticmethod
+    def _unlink(job_file: Path, *kinds: str) -> None:
+        job = load_job(job_file)
+        for kind in kinds:
+            path = valid_artifact_path(job, kind)
+            assert path is not None, kind
+            path.unlink()
+
+    @staticmethod
+    def _invalidated_kinds(events: list[Event]) -> list[str]:
+        return [
+            event.data["kind"]
+            for event in events
+            if event.type == EventType.ARTIFACT_INVALIDATED.value
+        ]
+
+    @staticmethod
+    def _registered(job: Job, kind: str) -> bool:
+        return any(artifact.kind == kind for artifact in job.artifacts)
+
+    def test_regenerated_source_cues_invalidate_old_translation_in_agent_mode(self) -> None:
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root)
+            self._unlink(job_file, "source_cues", "word_transcript")
+
+            with self._asr(root / "input.mp4", MagicMock(return_value=_REGENERATED_TRANSCRIPT)):
+                result = continue_workflow(job_file, event_sink=events.append)
+
+            job = load_job(job_file)
+            # 旧时间轴的译文不得继续登记，更不得据此判 completed。
+            self.assertFalse(self._registered(job, "translated_cues"))
+            self.assertEqual(result.status, "awaiting_input")
+            self.assertNotIn(EventType.WORKFLOW_COMPLETED.value, [event.type for event in events])
+            source = load_cues(valid_artifact_path(job, "source_cues"))
+            self.assertEqual(
+                [(cue.start_ms, cue.source_text) for cue in source], [(3000, "Goodbye.")]
+            )
+            # 新的 Agent 批次针对的是新源 cue。
+            batches = valid_artifact_path(job, "translation_batches")
+            assert batches is not None
+            self.assertIn("Goodbye.", batches.read_text(encoding="utf-8"))
+            self.assertNotIn("Hello.", batches.read_text(encoding="utf-8"))
+            invalidated = self._invalidated_kinds(events)
+            for kind in ("translated_cues", "translated_srt", "bilingual_ass", "source_srt"):
+                self.assertIn(kind, invalidated)
+
+    def test_regenerated_source_cues_are_retranslated_in_api_mode(self) -> None:
+        seen: list[str] = []
+
+        def translate(batch, _config, **_kwargs):
+            seen.extend(item.source_text for item in batch.items)
+            return {item.id: "再见。" for item in batch.items}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root, provider="api")
+            self._unlink(job_file, "source_cues", "word_transcript")
+
+            with (
+                self._asr(root / "input.mp4", MagicMock(return_value=_REGENERATED_TRANSCRIPT)),
+                patch.dict("os.environ", _API_ENV),
+                patch("xvt.pipeline.translation.translate_batch", side_effect=translate),
+            ):
+                result = continue_workflow(job_file)
+
+            job = load_job(job_file)
+            source = load_cues(valid_artifact_path(job, "source_cues"))
+            translated = load_cues(valid_artifact_path(job, "translated_cues"))
+            # 译文必须对应新的源 cue：同一条时间轴、新文本的译文。
+            self.assertEqual(
+                [(cue.id, cue.start_ms, cue.end_ms) for cue in translated],
+                [(cue.id, cue.start_ms, cue.end_ms) for cue in source],
+            )
+            self.assertEqual([cue.target_text.rstrip("。") for cue in translated], ["再见"])
+            self.assertEqual(seen, ["Goodbye."])
+            self.assertEqual(result.status, "completed")
+
+    def test_identical_resegmentation_keeps_translation_without_asr(self) -> None:
+        """负向控制：words 还在时重切逐字相同，不失效、不重译、不调 ASR。"""
+
+        events: list[Event] = []
+        transcribe = MagicMock(side_effect=AssertionError("ASR must not run"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root)
+            before = artifact_checksum_for(load_job(job_file), "translated_cues")
+            self._unlink(job_file, "source_cues")
+
+            with self._asr(root / "input.mp4", transcribe):
+                result = continue_workflow(job_file, event_sink=events.append)
+
+            job = load_job(job_file)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(self._invalidated_kinds(events), [])
+            self.assertEqual(artifact_checksum_for(job, "translated_cues"), before)
+            self.assertIsNotNone(valid_artifact_path(job, "translated_cues"))
+            transcribe.assert_not_called()
+
+    def test_source_qa_hold_does_not_leave_stale_source_srt(self) -> None:
+        """源 QA 不放行而提前 return 时，旧 source.srt 不得以 checksum 有效的姿态留下。
+
+        转写腿在 QA 处提前 return、不渲染 ``source.srt``；若失效集合扣掉了它，旧时间轴
+        的那份会一直有效，确认放行后的 ``continue`` 也不会重渲，直接交付旧文件。
+        """
+
+        no_asr = MagicMock(side_effect=AssertionError("ASR must not run"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root)
+            self._unlink(job_file, "source_cues", "word_transcript")
+
+            with self._asr(root / "input.mp4", MagicMock(return_value=_OVERWIDE_TRANSCRIPT)):
+                resume_job(job_file)
+
+            job = load_job(job_file)
+            self.assertIsNone(valid_artifact_path(job, "source_srt"))
+            self.assertFalse(self._registered(job, "translated_cues"))
+            self.assertIs(job.stages[StageName.SUBTITLE_QA].status, StageStatus.AWAITING_INPUT)
+
+            # 未确认前 continue 照旧停在源 QA 等待，不重跑 ASR。
+            with self._asr(root / "input.mp4", no_asr):
+                first = continue_workflow(job_file)
+            self.assertEqual(first.status, "awaiting_input")
+            self.assertIsNone(valid_artifact_path(load_job(job_file), "source_srt"))
+
+            acknowledge_subtitle_review(job_file)
+            with self._asr(root / "input.mp4", no_asr):
+                second = continue_workflow(job_file)
+
+            job = load_job(job_file)
+            source_srt = valid_artifact_path(job, "source_srt")
+            assert source_srt is not None
+            text = source_srt.read_text(encoding="utf-8")
+            self.assertIn("00:00:03,000", text)
+            self.assertIn(_OVERWIDE_WORD, text)
+            self.assertNotIn("Hello.", text)
+            self.assertEqual(second.status, "awaiting_input")
+
+    def test_regeneration_invalidates_source_review_revision(self) -> None:
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root)
+            template = prepare_source_review(job_file, [1])
+            payload = json.loads(template.read_text(encoding="utf-8"))
+            payload["items"][0]["text"] = "Hello there."
+            template.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            apply_source_review_fixes(job_file, template)
+            self.assertIsNotNone(valid_artifact_path(load_job(job_file), "source_review_revision"))
+            self._unlink(job_file, "source_cues", "word_transcript")
+
+            with self._asr(root / "input.mp4", MagicMock(return_value=_REGENERATED_TRANSCRIPT)):
+                continue_workflow(job_file, event_sink=events.append)
+
+            job = load_job(job_file)
+            self.assertFalse(self._registered(job, "source_review_revision"))
+            self.assertIn("source_review_revision", self._invalidated_kinds(events))
+
+    def test_read_back_source_cues_are_not_treated_as_regenerated(self) -> None:
+        """``resume.py`` 的读回再写入口（``source_cues`` 有效、只缺 ``source_srt``）不失效。
+
+        登记的源 cue 刻意换成紧凑 JSON（模拟旧序列化格式）：读回再写会产出字节不同、
+        语义相同的文件。若误归为「重新生成」，按 checksum 比较就会整片失效旧译文。
+        """
+
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root)
+            job = load_job(job_file)
+            cues_path = valid_artifact_path(job, "source_cues")
+            assert cues_path is not None
+            cues_path.write_text(
+                json.dumps(json.loads(cues_path.read_text(encoding="utf-8"))), encoding="utf-8"
+            )
+            job.artifacts = [
+                Artifact(item.kind, item.path, file_checksum(cues_path))
+                if item.kind == "source_cues"
+                else item
+                for item in job.artifacts
+            ]
+            save_job(job)
+            before = artifact_checksum_for(job, "translated_cues")
+            self._unlink(job_file, "source_srt")
+
+            with self._asr(root / "input.mp4", MagicMock(side_effect=AssertionError("no ASR"))):
+                result = continue_workflow(job_file, event_sink=events.append)
+
+            job = load_job(job_file)
+            self.assertEqual(self._invalidated_kinds(events), [])
+            self.assertEqual(artifact_checksum_for(job, "translated_cues"), before)
+            self.assertEqual(result.status, "completed")
+
+    def test_subtitle_job_reparsed_from_input_invalidates_revision(self) -> None:
+        """``resume.py`` 纯字幕 Job 的重新生成入口：源 cue 失效后从 ``input_subtitles`` 重新解析。
+
+        做过源文修订的 Job 丢了 ``source-cues.json``，重新解析出的是修订前的原文，与登记
+        的修订版 checksum 不同：修订记录与针对修订版的 Agent 批次都必须随之失效。
+        """
+
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.srt"
+            source.write_text("1\n00:00:00,000 --> 00:00:01,500\nHello world.\n", encoding="utf-8")
+            job = run_subtitle_transcription(source, root / "output", language="en")
+            job_file = get_job_file(job)
+            set_workflow_config(job, WorkflowConfig(target_language="zh-CN", provider="agent"))
+            save_job(job)
+            template = prepare_source_review(job_file, [1])
+            payload = json.loads(template.read_text(encoding="utf-8"))
+            payload["items"][0]["text"] = "Hello there."
+            template.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            apply_source_review_fixes(job_file, template)
+            self.assertEqual(continue_workflow(job_file).status, "awaiting_input")
+            job = load_job(job_file)
+            batches = valid_artifact_path(job, "translation_batches")
+            assert batches is not None
+            self.assertIn("Hello there.", batches.read_text(encoding="utf-8"))
+            self.assertIsNotNone(valid_artifact_path(job, "source_review_revision"))
+            self._unlink(job_file, "source_cues")
+
+            result = continue_workflow(job_file, event_sink=events.append)
+
+            job = load_job(job_file)
+            invalidated = self._invalidated_kinds(events)
+            self.assertIn("source_review_revision", invalidated)
+            self.assertIn("translation_batches", invalidated)
+            self.assertFalse(self._registered(job, "source_review_revision"))
+            self.assertEqual(result.status, "awaiting_input")
+            batches = valid_artifact_path(job, "translation_batches")
+            assert batches is not None
+            self.assertIn("Hello world.", batches.read_text(encoding="utf-8"))
+            self.assertNotIn("Hello there.", batches.read_text(encoding="utf-8"))
+
+    def test_resume_alone_also_invalidates_old_translation(self) -> None:
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file = self._translated_job(root)
+            self._unlink(job_file, "source_cues", "word_transcript")
+
+            with self._asr(root / "input.mp4", MagicMock(return_value=_REGENERATED_TRANSCRIPT)):
+                resume_job(job_file, event_sink=events.append)
+
+            job = load_job(job_file)
+            self.assertFalse(self._registered(job, "translated_cues"))
+            self.assertIn("translated_cues", self._invalidated_kinds(events))
+            self.assertIs(job.stages[StageName.TRANSLATE].status, StageStatus.PENDING)
+            self.assertIn("translate", plan_advance_steps(job, require_workflow_config(job)))
 
 
 class StaleAgentManifestPlanTest(unittest.TestCase):
