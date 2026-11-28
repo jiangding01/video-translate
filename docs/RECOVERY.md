@@ -102,6 +102,8 @@
 
 `_advance_workflow` 在发 `workflow_completed` **之前**重新跑一次 `plan_advance_steps`，不为空就抛 `InternalError`（`category="workflow"`，退出码 4），消息列出剩余步骤。执行侧与 planner 对同一份 Job 状态给出相反结论属于内部不一致：`status` 会说还差一步而 `continue` 说已完成，`batch-continue` 更会把条目记成完成，用户不会再回来看它。守卫刻意 fail closed，不降级成警告。
 
+**第二条并列的终检**：源字幕 `source_cues` 与 `source_srt` 必须都 checksum 有效，否则同样抛 `InternalError`（消息列出缺哪项）。`plan_advance_steps` 不覆盖转写腿，只要求源字幕的 Job（无目标语言、不烧录）计划恒为空，单靠第一条会在 `source_cues` 根本不存在时照样报完成；任何工作流目标都以源字幕为前提，只在内部不一致时触发。
+
 这条守卫同时是「`completed` 必须对应一个真的完成了的 Job」的常驻回归网：测试里打桩只允许替掉真实的网络、模型与 FFmpeg 调用，产物落盘、artifact 登记与 stage 推进必须照真实运行来，否则守卫会在断言 `completed` 之前先抛错。
 
 ### 翻译策略与批次大小的回退
@@ -322,6 +324,8 @@
 
 **它不是新的状态机行为，是给一个已经正确的行为配一个入口。** 上一节的内容 checksum 回退本来就处理得了「媒体搬家」：路径变了、内容没变时，回退的三条件仍然全部成立（proof 里的烧录时身份重算出的指纹不变，源媒体当前内容 checksum 不变），指纹照旧判成立、Job 零重烧回到 `complete`。此前缺的只是一个受支持的方式去改那个路径——只能手改 `job.json`。
 
+**稳态成本**：`relink-source-media` 只改 `burn_media`，proof 登记的仍是旧路径身份，指纹快路径从此永久失配，之后每次 `status` / `continue` 都走内容 checksum 回退、整份哈希一遍源媒体（可能是 GB 级），耗时与源媒体大小成正比，结论是判有效。暂不消除：消除需在 relink 时重签 v2 proof，而 proof 是约束 7 点名的授权凭据，不为性能代价去改它。
+
 ### 放行条件（全部满足才写入）
 
 - Job 身份匹配、有持久化 workflow 目标且 `burn` 为真。
@@ -396,6 +400,8 @@
 - 候选文件 SHA-256
 
 重复 `burned_video` 一律 fail closed。
+
+**判定分三步，放在一个只读 checksum 作用域里（源媒体只哈希一次）**：① 不要求源媒体的指纹比对；② 取源媒体内容 checksum；③ 与 proof 登记的 `source_media_checksum` 比较。**顺序固定**，两者同时不成立时先报更上游的指纹过期。报错因此分两种：指纹真的过期，或源媒体内容与 proof 不符，报 `fingerprint is stale`；指纹匹配但算不出源媒体内容 checksum（只会出现在远程 Job，登记的 `source_video` 缺失或 checksum 失效），报「source media content cannot be verified…」，出口是 `continue`（重新下载源媒体并重烧）。此前后一种也被报成「fingerprint is stale」，是错误归因。
 
 **导航侧还有两道源媒体前置判定**（`burned_output_relink_recovery_available`，`status` 推荐 relink 之前先过，与命令本体同口径）：本地媒体文件必须在登记路径（只 stat，不哈希源媒体内容）；远程 Job 的 `source_video` 必须 checksum 有效（取 recovery 已算好的结果，零额外哈希）。任一不满足都不推荐 `relink-burned-output`，远程 Job 落到 `retryable`、推荐 `continue`（会重新下载并重烧），避免推荐一条必然失败的命令。
 
