@@ -2133,6 +2133,7 @@ class BurnFingerprintArtifactTest(unittest.TestCase):
                         job,
                         config,
                         burned_video_valid=False,
+                        source_video_valid=True,
                     )
                 )
 
@@ -2477,6 +2478,59 @@ class BurnFingerprintArtifactTest(unittest.TestCase):
             burned.unlink()
 
             self.assertEqual(relink_burned_output(job_file, candidate), candidate.resolve())
+
+    def _remote_relinkable_job(self, root: Path) -> tuple[Path, Path, Path]:
+        job_file, burned, candidate = self._relinkable_job(root)
+        job = load_job(job_file)
+        job.input = "https://example.com/video.mp4"
+        source_video = root / "source-video.mp4"
+        source_video.write_bytes((root / "video.mp4").read_bytes())
+        job.artifacts.append(
+            Artifact("source_video", str(source_video), file_checksum(source_video))
+        )
+        save_job(job)
+        _record_burn_fingerprint(job_file)
+        return job_file, burned, source_video
+
+    def test_recovery_offers_relink_for_remote_job_with_intact_source_video(self) -> None:
+        """负向控制：远程源媒体完好、成品被移走时仍推荐 relink。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            job_file, burned, _source = self._remote_relinkable_job(Path(directory))
+            burned.unlink()
+
+            plan = build_recovery_plan(job_file)
+
+        self.assertEqual(plan.category, "awaiting_input")
+        self.assertIn("relink-burned-output", plan.primary_command or "")
+
+    def test_recovery_does_not_offer_relink_when_remote_source_video_is_gone(self) -> None:
+        """命令本体在源媒体缺失时拒绝，导航侧不得推荐它。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            job_file, burned, source = self._remote_relinkable_job(Path(directory))
+            burned.unlink()
+            source.unlink()
+
+            plan = build_recovery_plan(job_file)
+
+        self.assertEqual(plan.category, "retryable")
+        self.assertNotIn("relink-burned-output", plan.primary_command or "")
+        self.assertIn("continue", plan.primary_command or "")
+
+    def test_recovery_does_not_offer_relink_when_remote_source_video_is_rewritten(self) -> None:
+        """文件还在但内容被改写：命令本体拿不到有效 checksum 而拒绝。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            job_file, burned, source = self._remote_relinkable_job(Path(directory))
+            burned.unlink()
+            source.write_bytes(b"rewritten-content")
+
+            plan = build_recovery_plan(job_file)
+
+        self.assertEqual(plan.category, "retryable")
+        self.assertNotIn("relink-burned-output", plan.primary_command or "")
+        self.assertIn("continue", plan.primary_command or "")
 
     def test_relink_burned_output_rejects_copied_job_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

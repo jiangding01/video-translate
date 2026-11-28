@@ -18,6 +18,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from xvt.cli import main
+from xvt.errors import UserInputError
 from xvt.job_store import create_job, load_job, save_job
 from xvt.models import Artifact, Cue
 from xvt.pipeline import build_translation_context
@@ -472,6 +473,33 @@ class PipelineRejectionTest(unittest.TestCase):
                 2,
             )
             self.assertEqual(job_file.read_bytes(), before)
+
+    def test_glossary_export_must_not_overwrite_the_context_report_on_first_run(self) -> None:
+        """报告尚未登记的首次运行里，骨架路径指向报告路径也得被拒绝，且不写任何文件。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file, _ = _job_with_source_cues(root, _fixture_cues())
+            report_path = job_file.parent / "artifacts" / "translation-context.json"
+            self.assertFalse(report_path.exists())
+            before = job_file.read_bytes()
+            with self.assertRaises(UserInputError):
+                build_translation_context(job_file, export_glossary=report_path)
+            self.assertEqual(
+                main(
+                    [
+                        "build-translation-context",
+                        str(job_file),
+                        "--export-glossary",
+                        str(report_path),
+                    ]
+                ),
+                2,
+            )
+            self.assertFalse(report_path.exists())
+            self.assertEqual(job_file.read_bytes(), before)
+            kinds = {artifact.kind for artifact in load_job(job_file).artifacts}
+            self.assertNotIn("translation_context", kinds)
 
     def test_missing_glossary_directory_is_rejected_before_anything_is_written(self) -> None:
         """目录不存在是用户输入错误（2），不是依赖故障（3），且不留半份产物。"""

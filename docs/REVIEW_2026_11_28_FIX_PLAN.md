@@ -101,6 +101,12 @@
 
 改动面：4 个源文件（`workflow.py`、`recovery.py`、`download.py`、`pipeline/context.py`）、3 个测试文件、4 份文档。
 
+### 实施记录
+
+- `/check` 无阻断。
+- 同类站点普查提出「烧录 `--output` 指向 `media-qa.json` / `burn-fingerprint.json` 会被覆写」。实测 FFmpeg 对 `.json` 扩展名报 `Unable to choose an output format`，退出前不创建文件，不可触发，不修。
+- 全量 1262 个测试、347 个子测试通过（含文档同步后 HANDOFF 守卫新增的子测试）。
+
 ## 第 3 批：O1 + O2 + O3 —— 唯一实现与死代码
 
 - **O1**：`pipeline/polish.py:186,212` 两处改调 `resolved_translation_policy(job, config)`。`polish → common` 已在 `tests/test_pipeline_imports.py` 的白名单里。

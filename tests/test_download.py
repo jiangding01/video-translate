@@ -409,6 +409,31 @@ class DownloadTest(unittest.TestCase):
         self.assertIsNone(event["speed"], "字节数未知时速度也不可信")
         self.assertEqual(event["total_bytes"], 100_000)
 
+    def test_download_reports_unknown_percent_for_null_or_missing_byte_count(self) -> None:
+        """JSON null 与缺键同样是「不知道」，不得被 `or 0` 兜成 0%（进度倒退）。"""
+
+        known, null_bytes, missing = self._download_with_progress(
+            [
+                {"downloaded_bytes": 50, "total_bytes": 100},
+                {"downloaded_bytes": None, "total_bytes": 100},
+                {"total_bytes": 100},
+            ]
+        )
+
+        self.assertEqual(known["percent"], 50.0)
+        self.assertIsNone(null_bytes["percent"])
+        self.assertIsNone(missing["percent"])
+        # 协议不变：字节数未知时事件里的 downloaded_bytes 照旧输出 0。
+        self.assertEqual(null_bytes["downloaded_bytes"], 0)
+        self.assertEqual(missing["downloaded_bytes"], 0)
+
+    def test_download_keeps_a_literal_zero_byte_count_as_zero_percent(self) -> None:
+        """负向控制：字面 0 是真值，仍报 0.0%。"""
+
+        (event,) = self._download_with_progress([{"downloaded_bytes": 0, "total_bytes": 100}])
+
+        self.assertEqual(event["percent"], 0.0)
+
     def test_download_ignores_unknown_progress_totals(self) -> None:
         events = []
         with tempfile.TemporaryDirectory() as directory:

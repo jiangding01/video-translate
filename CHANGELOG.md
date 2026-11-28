@@ -6,6 +6,10 @@
 
 ### Fixed
 
+- **源媒体不在了或被改写时，`status` 不再推荐一条必然失败的 `relink-burned-output`。** 此前只要烧录成品被移走、v2 proof 有效就推荐它，而命令本体还要核对源媒体：远程 Job 的 `source_video` 被删或内容被改写时，用户照做只会得到报错。现在远程 Job 落到可重试、推荐 `continue`（重新下载并重烧）。
+- **下载进度遇到缺失的已下载字节数时报「未知」，不再倒退成 0%。** yt-dlp 偶发给出 null 或缺键，此前被当成「已下载 0 字节」，进度条会当场归零；现在进度百分比为 null，字面 0 照常。
+- **`build-translation-context --export-glossary` 不再能盖掉报告自己。** 首次运行时把骨架路径指到 `artifacts/translation-context.json`，会在写入前以退出码 2 拒绝，不写任何文件。
+
 - **原子 `xvt burn` 换字体之后，`continue` 不再把那份字体错位的 ASS 当成已测过的布局复用。** 此前 `xvt burn --target-font B` 会覆写并重新登记 `bilingual.ass`，随后工作流烧录腿看到「checksum 有效」就复用它，成品是字体 B，而行宽 QA 与烧录证明记的是字体 A，`status` 仍报完成。现在复用前会把磁盘上的 ASS 与按当前配置重渲的结果逐字比对，不一致就照旧重测重渲；渲染代码升级后旧 ASS 同样不再被沿用。不改产物格式、事件和报告，在途 Job 与人工确认不受影响。
 
 - **`xvt <命令> --help` 不再对带硬默认值的参数声称「省略时回退 Job 已存设置」。** 这句话写在 `_ARG_HELP` 的共享文案里、一条配 5 个命令，于是 28 个注册点有 18 个在说谎：`run` / `batch` 的六个翻译参数全错——它们**创建**新 Job，连「已存设置」都不存在，而省略 `--provider` 拿到的是 `auto`、`--max-retries` 是 4、`--timeout-seconds` 是 180；`translate` / `retranslate-cues` 的这三个同样带硬默认。现在这句不进共享文案，由各注册点按自己有没有 `default` 显式拼上，只有真会回退的十处带它（`polish-translation` 的四个，以及 `prepare-translation` / `translate` 的 `--translation-quality`、`--batch-size`、`--translation-style`）。同一个毛病的第二处长法是 `--cue`：共享文案说「order matters」，但 `prepare-source-review` 的 fingerprint 与模板两头都走 `sorted(cue_ids)`，顺序根本不影响结果；现在三处各说自己的——`retranslate-cues` 按传入顺序分配批次编号并把它压进 manifest fingerprint，`apply-cue-retranslation` 必须照原顺序才能重算出同一份 manifest（顺序不同会被拒成「manifest 与当前版本生成的不一致」，而用户的输入一个字节都没变），`prepare-source-review` 刻意不提顺序。**既有守卫差点把这事锁死**：`tests/test_cli_command_tables.py` 强制同名参数 help 逐字一致，那正是「回退句只能写进共享文案」的成因，现在它比**基础**文案，受控后缀是唯一允许的差异、不是逐处手写的口子；另补三道守卫（带回退句的不得有 `default`、真会回退的四处必须留着那句、三处 `--cue` 的顺序主张各自对账）。README 的参数说明与默认值此前写的就是实际行为，不受影响。

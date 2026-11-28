@@ -1471,6 +1471,7 @@ def _recovery_for_workflow(
         job,
         workflow,
         burned_video_valid="burned_video" in valid_artifacts,
+        source_video_valid="source_video" in valid_artifacts,
     ):
         return plan(
             "awaiting_input",

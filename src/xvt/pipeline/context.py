@@ -82,6 +82,7 @@ def build_translation_context(
     # 导出路径的两道校验都排在抽取与写盘**之前**。本函数的契约是「拒绝时不写任何
     # 文件、不登记 artifact」，而骨架导出本身排在 artifact 登记之后：等到那一步才
     # 发现路径不能用，产物已经落了半份。
+    report_path = get_job_directory(job) / "artifacts" / "translation-context.json"
     glossary_target: Path | None = None
     if export_glossary is not None:
         glossary_target = Path(export_glossary).expanduser().resolve()
@@ -92,7 +93,9 @@ def build_translation_context(
         # 媒体位不再单独解析——为一次路径比对去算 GB 级媒体的 checksum 不值得。
         assert_safe_output(
             glossary_target,
-            protected=protected_job_paths(job, get_job_file(job), writing_kind=""),
+            protected=protected_job_paths(
+                job, get_job_file(job), writing_kind="", extra=(report_path,)
+            ),
             label="glossary skeleton",
         )
         if not glossary_target.parent.is_dir():
@@ -130,7 +133,6 @@ def build_translation_context(
     report["source_cues_checksum"] = file_checksum(source_path)
     report["remote_info_checksum"] = remote_checksum
 
-    report_path = get_job_directory(job) / "artifacts" / "translation-context.json"
     write_json(report_path, report)
     add_artifact(job, "translation_context", report_path, event_sink)
 

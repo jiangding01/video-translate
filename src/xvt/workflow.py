@@ -340,10 +340,13 @@ def missing_burn_source_media(
     「这个文件还在不在」，不是「内容对不对」。内容比对仍归
     ``_burn_fingerprint_satisfied`` / ``_burn_proof_fingerprint_matches``。
 
-    ``local_only`` 是两个调用点刻意的差异：recovery 侧只认本地媒体，因为远程 Job
-    的下载产物缺失时 ``continue`` 能重新获取，那是真出口，不该归 ``manual_fix``；
-    relink 侧两种都点名，它对两者都已经 fail closed。远程 Job 从未登记过
-    ``source_video`` 时返回 None——没有可点名的位置，不猜。
+    ``local_only`` 区分调用点：recovery 的 ``manual_fix`` 判定只认本地媒体，因为
+    远程 Job 的下载产物缺失时 ``continue`` 能重新获取，那是真出口，不该归
+    ``manual_fix``；relink 命令本体两种都点名，它对两者都已经 fail closed。第三个
+    调用点是 ``burned_output_relink_recovery_available``，它只对本地媒体调用（不传
+    ``local_only``，本地分支不受该参数影响），远程媒体改看 recovery 传入的
+    ``source_video_valid``，因为远程不止要文件在，内容 checksum 也得有效。远程 Job
+    从未登记过 ``source_video`` 时返回 None——没有可点名的位置，不猜。
     """
 
     media_value = _burn_media_value(job, config)
@@ -551,15 +554,26 @@ def burned_output_relink_recovery_available(
     config: WorkflowConfig,
     *,
     burned_video_valid: bool,
+    source_video_valid: bool,
 ) -> bool:
     """判断 status 是否可安全提示已移动成品的重新关联。
 
-    ``burned_video_valid`` 由 recovery 已计算的 artifact 校验结果提供，避免 status
-    重复读取大型成品；此检查也刻意不读取源媒体内容。真正的 relink 命令会在写入前
-    重新计算并比对。
+    ``burned_video_valid`` / ``source_video_valid`` 由 recovery 已计算的 artifact
+    校验结果提供，避免 status 重复读取大型文件；此检查也刻意不读取源媒体内容。
+    真正的 relink 命令会在写入前重新计算并比对。
+
+    与命令本体对源媒体的两道拒绝同口径，否则 status 会推荐一条必然失败的命令：
+    本地媒体文件不在（只 ``stat``），远程 Job 的 ``source_video`` 缺失或内容已被
+    改写（``source_video_valid`` 为假；命令本体拿不到有效的源媒体 checksum 也拒绝）。
+    这两种情形落到 ``continue``，后者会重新获取并重烧。
     """
 
     if not config.burn:
+        return False
+    if _burn_media_is_remote(_burn_media_value(job, config)):
+        if not source_video_valid:
+            return False
+    elif missing_burn_source_media(job, config) is not None:
         return False
     burned_videos = [artifact for artifact in job.artifacts if artifact.kind == "burned_video"]
     if len(burned_videos) != 1:

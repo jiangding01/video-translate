@@ -728,7 +728,11 @@ def download_remote_media(
             except json.JSONDecodeError:
                 return
             try:
-                downloaded: int | None = int(float(progress.get("downloaded_bytes") or 0))
+                raw_downloaded = progress.get("downloaded_bytes")
+                # JSON null 与缺键同样是「不知道」，不能被 `or 0` 兜成 0；字面 0 是真值。
+                downloaded: int | None = (
+                    None if raw_downloaded is None else int(float(raw_downloaded))
+                )
             except (TypeError, ValueError):
                 # 解析不出来就是「不知道下了多少」，**不是「下了 0 字节」**：带着 0 去除
                 # total 会报出 0%，正是烧录侧刚修掉的那个「进度倒退回 0%」。
