@@ -1,6 +1,8 @@
 # 项目交接说明
 
-更新时间：2026-11-28（HEAD `c5d64b8`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+更新时间：2026-11-28（HEAD `5f43d94`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+
+2026-11-28 **第 2 批修了三处小问题（M1 / M2 / L2）。** M1：`status` 只在源媒体完好时才推荐 `relink-burned-output`——本地媒体 stat 文件在不在，远程 Job 要求 `source_video` checksum 有效（取 recovery 已算好的结果，零额外哈希）；不满足时远程 Job 落到 `retryable`，推荐 `continue` 重新下载并重烧，不再推荐必然失败的命令。M2：下载进度里 `downloaded_bytes` 为 JSON null 或缺键时记「未知」，`percent` 为 null，字面 0 保留；事件的 `downloaded_bytes` 字段未知时仍输出 0（既有协议，未动）。L2：`--export-glossary` 的覆盖保护现在也保护 `artifacts/translation-context.json`，首次运行指向它会以退出码 2 拒绝。**影响**：不改 artifact、schema、事件类型。`/check` 无阻断；同类普查提出的「烧录 `--output` 指向 `media-qa.json` 会被覆写」实测 FFmpeg 报 `Unable to choose an output format`，不可触发，不修。新增低优 N2（relink 把源媒体 checksum 失效报成「fingerprint is stale」，只影响文案，待决策）。**待做**：第 3 批（O1–O3）。见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)、[修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)、[恢复与回填契约](docs/RECOVERY.md#烧录-proof-与成品重新关联资格)。
 
 2026-11-28 **增量审查产出 12 条发现，第 1 批修了 H1：烧录腿复用 ASS 前先确认它就是当前配置会渲染出的那一份。** 原子 `xvt burn --target-font B` 会覆写并重新登记 `artifacts/bilingual.ass`，之后工作流烧录腿的 `_reusable_rendered_layout` 因「checksum 有效」把它当渲染腿产物复用，成品是字体 B 而布局 QA 与 v2 proof 记的是 A，违反不可破坏约束 4。现在复用判定多了第七项绑定：磁盘 ASS 文本必须与按当前 cue、画幅和样式选项调 `render.bilingual_ass_text` 重渲的结果逐字相同（它与 `save_bilingual_ass` 共用私有的 `_bilingual_ass_file`），否则照旧重测重渲；渲染代码升级而 `wrap` 版本没升时同样拒绝复用。**影响**：不改 artifact、报告、事件、schema，协议快照零 diff，在途 Job 的报告与人工确认都不失效。`/check` 两轮无阻断，9 条拒绝用例变异验证全部转红。**待做**：第 2 批（M1+M2+L2）与第 3 批（O1–O3）按方案推进，L1、L3、O4–O6 与 N1 保持待决策。清单见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)，方案与实施记录见 [修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)，契约见 [恢复与回填契约](docs/RECOVERY.md#烧录腿复用渲染腿的布局-qa-与-ass)。
 
@@ -28,7 +30,7 @@
 | Python | 3.11 及以上 |
 | 当前主线 | 先完成字幕质量与自适应源字幕闭环，再评估 App |
 | Job schema | v1（端到端目标为可选 `config.workflow` / `WorkflowConfig`） |
-| 自动化测试 | 1256 个测试、345 个子测试，全部通过（2026-11-28） |
+| 自动化测试 | 1262 个测试、347 个子测试，全部通过（2026-11-28） |
 | 静态检查 | Ruff lint 和 formatter 通过 |
 | 打包 | wheel 和 source distribution 已验证 |
 | CI | GitHub Actions（ubuntu + macos × Python 3.11/3.13 矩阵）跑 ruff、pytest、CLI 冒烟与 `uv build` |
@@ -87,7 +89,7 @@
 
 接手约定：按 AGENTS「迭代开发流程」八步走（`/think` 出方案存 `docs/` → 对抗审查 → 批准后开发 → `/check` 循环 → 更新文档 → 问过再提交 → 用户手动合并 → 拉取收尾）；每条一个 `feat/` 分支、串行开 PR；行为变化补测试且至少一条「不该红时不红」；改完同步 README / ARCHITECTURE / RECOVERY / CHANGELOG / 本文件，并全仓 `rg` 核旧口径残留。本文件受 `tests/test_handoff_budget.py` 守卫，新条目 ≤ 2KB、总量 ≤ 200 行 / 32KB。**头部「更新时间」那行一律写 `（HEAD <父提交>，main，工作树干净；写于 … 会话）`，即便改动要走 `feat/` 分支与 PR，也不要写「本条改动在 `feat/xxx` 上待合并」**：那是一个会变的未来状态，分支合并并删除后它当场过时，而没人会回头改——2026-10-23 至 24 这样连留了四条，每条都要事后补一次提交。父提交 hash 描述的是「这份文件所讲的代码基线」，是提交那一刻的事实，不会过时。
 
-1. **2026-11-28 审查修复的第 2 批与第 3 批**（[修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)，H1 已在第 1 批修完）。第 2 批：M1（远程 Job 的 relink 导航资格与命令本体同口径）+ M2（`downloaded_bytes` 缺值报「未知」）+ L2（骨架导出保护自己的报告路径）；第 3 批：O1–O3（润色改调唯一的 `resolved_translation_policy`、删重复指纹实现与死代码，纯重构、协议快照必须零 diff）。单分支串行，一批一个 PR。
+1. **2026-11-28 审查修复的第 3 批**（[修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)，H1、M1、M2、L2 已修）。O1–O3：润色改调唯一的 `resolved_translation_policy`、删重复指纹实现与死代码，纯重构，协议快照必须零 diff。单分支串行，一个 PR。
 2. **三行布局的行距**（观感，**落点已被实测推翻，重写如下；建议等 E2 的重测重渲在真实使用中跑过一轮**）。原落点「两种 Style 共用 `marginv=16`，只调样式参数」是在错误的机制理解上写的：双语不是两个事件，而是 `render.py` 里 `f"{target}\\N{{\\rSource}}{source}"` 的**单事件内换行**，`marginv` 只管整块距底边多远、`Source` 样式的 `marginv` 根本不参与定位。2026-11-01 用验收 Job 实渲四组证实：`marginv` 16→40 只让字幕整体上移、三行相对间距**一模一样**；缩小 `source_size` 反而让那道缝更窄（方向相反）。**真正能动它的只有在 `\N` 处插覆盖标签**（`\N{\fs<gap>}\h\N{\rSource}` 插一个小字号空行）。实渲标定：gap≈0.2×`target_size` 缝≈译文行距、0.3× 分组清晰、0.5× 过头像独立字幕；**用户 2026-11-01 表态不在意分组效果，取 0.2×**（4K 下 target_size=20 即 4），按比例算而非硬编码，但需再渲一组 1080p 确认小画幅成立。**连带代价**：要同步验证测量侧（`measure_bilingual_line_widths` 走另一处事件构造 `render.py:252`，插空行应不改行宽但须实测而非推断），且会让所有布局 QA 报告**再**失效一次——E2 刚失效过一次，建议等它的重测重渲在真实使用中跑过一轮再做。候选帧见会话临时目录（已失效，需要时按上述参数重渲）。
 3. **E12：下载与烧录的画质上限（`--max-height` 一类）**（[验收发现清单](docs/REVIEW_FINDINGS_2026_11_01.md) E12，`待决策`）。4 分钟视频按 2160p 下载并烧录，成品 463 MB，而「只要 1080p 成品」是常见需求、现在没有任何参数能压。**「4K/8K 不设上限」是 ROADMAP 记过的有意设计、不是漏项**，所以先要定清楚限的是下载、是烧录、还是两者各自可限（只限下载会连源媒体一起降质，只限烧录则仍按原画下载付带宽与磁盘）。落点在下载格式选择与烧录前缩放，**两处都要进烧录 fingerprint**，否则换了上限的重跑会判已完成并复用旧成品；因此还要同步 v2 proof 的匹配条件与 [恢复与回填契约](docs/RECOVERY.md)。
 4. **A2：翻译侧预算按阅读单位计并在 prompt 解释口径**（ROADMAP 近期已立项，**协议变更**）。`translate.py:458/540` 的 `max_target_characters` 改用 `textwidth.reading_units` 口径并去掉或重审 `character_limit=18` 封顶；`translation_provider.py` 翻译 prompt v5→v6、polish v3→v4 向模型说明「标点不计、CJK 下 Latin 半字」并加 BaoCut 的双向表述（`Length is part of correctness` + 预算不压过语义）；按 AGENTS 第 8 条重生成协议快照 golden；CHANGELOG 写明在途 API checkpoint 重置。**前置条件（2026-11-01 重写）**：原写「先拿到『模型因预算过紧砍掉术语』的真实样本」，但实测 21 个历史 Job **带术语表的是 0 个**——从没用过 `--glossary`，而没有术语表就不可能产生「砍掉术语」的样本。所以这条不是「等样本出现」，是**除非开始用 `--glossary` 跑真实任务，否则验证不了**。顺带排除一个伪信号：1636 条中译 cue 的「中译/源文字符比」中位数 0.31、<0.25 的 322 条，看着像过度压缩，但中英字符密度本就差约 3 倍，这个分布分不出「合理意译」与「被预算砍了」，**不可用作证据**。

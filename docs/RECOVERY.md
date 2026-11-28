@@ -291,7 +291,7 @@
 源媒体不在登记路径时 `render` 与 `burn` 都会以 `video file does not exist: <path>` 失败（两步都要读实际媒体文件）。因此：
 
 - **`status` / `continue` 的恢复分类**：计划只剩 `render` / `burn` 且**本地**源媒体不在登记路径时归 `manual_fix`，`reason` 点名那个路径——不推荐一条必然再次失败的 `continue`。导航给出两条出口：把源媒体**原样**放回该路径，或者（媒体是永久搬家时）用下一节的 `relink-source-media` 把持久化路径指到新位置。**`primary_command` 只在 `relink-source-media` 真的会成功时才给它**：该命令本身要求 checksum 有效的 v2 proof，拿不到就以退出码 2 失败，因此这道资格交给 workflow 侧的 `source_media_relink_available` 把关（与命令本体共用同一份判定，不在 `recovery` 就地重造）；只有 legacy fingerprint 的旧 Job 维持 `primary_command` 为 `None`，只点名那个路径。两支都**不**承诺「放回去就不必 `continue`」——指纹快路径要求 `{path, size, mtime_ns}` 全等，mtime 变了得走内容 checksum 回退，而存量 proof 缺 `source_media_identity` 时回退拿不到授权、Job 仍落到 `burn`；因此统一让用户之后重新运行 `xvt status` 看下一步。`alternative_commands` 两支都为空。刻意**不**推荐 `xvt burn JOB --media NEW`：它能产出合格成品，但不改持久化的源媒体路径，Job 会继续停在同一状态。
-- **远程 Job 刻意例外**：下载产物缺失时 `continue` 能重新获取媒体，那是真出口，仍按 `retryable` 处理。
+- **远程 Job 刻意例外**：下载产物缺失时 `continue` 能重新获取媒体，那是真出口，仍按 `retryable` 处理；缺失成品的 relink 推荐同样要求 `source_video` checksum 有效，否则也落到 `retryable` / `continue`（见「烧录 proof 与成品重新关联资格」）。
 - **计划里还有 `translate` 等步骤时不拦**：那些步骤 `continue` 能真正推进。
 - **`relink` 的报错**：源媒体不在原路径时报「source media is missing: `<path>`」而不是「fingerprint is stale」——指纹并没有过期，是算不出来。方向不变（两者都拒绝），只是说对了原因。
 
@@ -377,6 +377,8 @@
 - 候选文件 SHA-256
 
 重复 `burned_video` 一律 fail closed。
+
+**导航侧还有两道源媒体前置判定**（`burned_output_relink_recovery_available`，`status` 推荐 relink 之前先过，与命令本体同口径）：本地媒体文件必须在登记路径（只 stat，不哈希源媒体内容）；远程 Job 的 `source_video` 必须 checksum 有效（取 recovery 已算好的结果，零额外哈希）。任一不满足都不推荐 `relink-burned-output`，远程 Job 落到 `retryable`、推荐 `continue`（会重新下载并重烧），避免推荐一条必然失败的命令。
 
 ### 不具备资格的情形
 
