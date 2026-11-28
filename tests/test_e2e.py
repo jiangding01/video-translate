@@ -2,6 +2,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,8 +23,10 @@ from xvt.pipeline import (
     run_local_transcription,
 )
 from xvt.recovery import build_recovery_plan, file_checksum, verify_job
+from xvt.render import font_for_language
 from xvt.workflow import (
     WorkflowOptions,
+    continue_workflow,
     plan_advance_steps,
     relink_source_media,
     run_workflow,
@@ -308,10 +311,11 @@ class EndToEndTest(unittest.TestCase):
         复用成立要求报告自己的 ``layout["measurement"] == "measured"``，而行宽测量能否
         成功取决于**本机有没有能渲染译文每个字形的字幕字体**（`qa.check_subtitles` 在
         `measure_bilingual_line_widths` 抛错时回退保守显示单位上限，并记一条
-        ``layout_measurement_unavailable``）。装了 CJK 字体的机器（本项目主力平台 macOS）
-        走测量成功一路；CI 的 ubuntu-latest 走降级一路（那边装的是 apt 的 ffmpeg，CI 从未
-        安装任何字幕字体，而 `render.font_for_language` 在 Linux 上给 zh 要 Noto Sans CJK SC）。
-        两条都是真实可达的行为，所以**两条都断言确定的计数**，而不是 skip 掉一条、也不是
+        ``layout_measurement_unavailable``）。装了 CJK 字体的机器走测量成功一路：本项目
+        主力平台 macOS 自带 Hiragino，CI 两个平台也都装了字幕字体（ubuntu 侧装
+        ``fonts-noto-cjk``，并由 ``.github/scripts/verify_layout_measurement.py`` 断言测量
+        结果为 measured），所以 CI 上两边都走复用一路。缺字体的机器走降级一路。两条都是
+        真实可达的行为，所以**两条都断言确定的计数**，而不是 skip 掉一条、也不是
         放宽成「1 或 2 都行」：
 
         - ``measured`` → 复用发生，两份产物各恰登记 1 次。
@@ -423,6 +427,92 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual(len(qa_reports), 2, decision)
                 self.assertEqual(len(ass_renders), 2, decision)
                 self.assertEqual(len(render_runs), 3, decision)
+
+    def test_workflow_burn_rerenders_an_ass_overwritten_by_an_atomic_burn(self) -> None:
+        """H1 真实路径：原子 burn 换字体覆写 `bilingual.ass` 后，工作流烧录腿不得复用它。
+
+        工作流跑完（渲染腿按字体 A，即平台默认字体，测量并写出 ASS，随后烧录）→
+        原子 `xvt burn --target-font B` 用字体 B 覆写并重新登记同一个 `bilingual.ass`
+        （布局 QA 只在内存里判，不落盘）→
+        `xvt continue` 进入的工作流烧录腿（`persist_workflow_qa=True`）。报告没变、
+        登记 checksum 恒有效，复用判定的前六项全部成立；只有「磁盘 ASS 等于当前配置
+        重渲结果」能拦住它。拦住时烧录腿重测重渲，最终 ASS 回到字体 A、与渲染腿留下的
+        字节相同。
+
+        字体 B 必须是本机真实存在、能渲染译文字形的另一个家族，否则原子 burn 的测量
+        可能降级，测不到复用那一步：macOS 用系统自带的 Heiti SC，Linux 用
+        `fonts-noto-cjk` 一并提供的 Noto Sans CJK JP（与默认的 SC 是同一字形集的不同家族）。
+        """
+
+        font_a = font_for_language("zh-CN")
+        font_b = "Heiti SC" if sys.platform == "darwin" else "Noto Sans CJK JP"
+        self.assertNotEqual(font_a, font_b)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            self._create_video(media)
+            source = root / "source.srt"
+            source.write_text(
+                "1\n00:00:00,200 --> 00:00:01,500\nHello world.\n",
+                encoding="utf-8",
+            )
+            translated = root / "translated.srt"
+            translated.write_text(
+                "1\n00:00:00,200 --> 00:00:01,500\n你好，世界。\n",
+                encoding="utf-8",
+            )
+
+            result = run_workflow(
+                WorkflowOptions(
+                    input=str(media),
+                    output=root / "work",
+                    subtitles=source,
+                    translation_subtitles=translated,
+                    target_language="zh-CN",
+                    burn=True,
+                    hardware_encoding=False,
+                )
+            )
+            self.assertEqual(result.status, "completed")
+            artifacts = Path(result.job_file).parent / "artifacts"
+            report = json.loads((artifacts / "qa-translated.json").read_text(encoding="utf-8"))
+            if report.get("layout", {}).get("measurement") != "measured":
+                self.skipTest(
+                    "本机 libass 量不出译文行宽（缺字幕字体），复用本就不会发生；"
+                    "见 .github/scripts/verify_layout_measurement.py"
+                )
+            ass_path = artifacts / "bilingual.ass"
+            rendered_ass = ass_path.read_bytes()
+            self.assertEqual(pysubs2.load(str(ass_path)).styles["Target"].fontname, font_a)
+
+            burn_translated_job(result.job_file, hardware_encoding=False, target_font=font_b)
+            # 前提：原子 burn 确实用字体 B 覆写并重新登记了同一个文件。
+            self.assertEqual(pysubs2.load(str(ass_path)).styles["Target"].fontname, font_b)
+            self.assertEqual(verify_job(result.job_file)["status"], "pass")
+
+            # 原子 burn 不签 v2 proof，它覆写的 `burned_video` 让烧录派生指纹不再成立：
+            # 恢复计划必须重新排出 burn，`continue` 才会进入工作流烧录腿。
+            atomic_job = load_job(result.job_file)
+            self.assertIn(
+                "burn", plan_advance_steps(atomic_job, require_workflow_config(atomic_job))
+            )
+            events: list = []
+            continued = continue_workflow(result.job_file, event_sink=events.append)
+            self.assertEqual(continued.status, "completed")
+
+            created = [
+                event.data.get("kind")
+                for event in events
+                if event.type == EventType.ARTIFACT_CREATED.value
+            ]
+            # 拒绝复用 → 现场重测（布局 QA 落盘登记一次）、重渲（ASS 登记一次）。
+            self.assertEqual(created.count("translated_subtitle_qa"), 1, created)
+            self.assertEqual(created.count("bilingual_ass"), 1, created)
+            self.assertEqual(ass_path.read_bytes(), rendered_ass)
+            job = load_job(result.job_file)
+            self.assertIs(job.stages[StageName.BURN].status, StageStatus.SUCCEEDED)
+            self.assertIs(job.stages[StageName.MEDIA_QA].status, StageStatus.SUCCEEDED)
 
     def test_apply_continue_still_blocks_on_failing_translated_subtitle_qa(self) -> None:
         """约束 4 的反证：复用不得让一次本该拦住的译文 QA 被跳过。
