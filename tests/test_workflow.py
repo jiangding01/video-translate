@@ -4,6 +4,7 @@ import os
 import shlex
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -16,6 +17,7 @@ import xvt.pipeline.semantic
 import xvt.pipeline.semantic_state
 import xvt.pipeline.transcription
 import xvt.pipeline.translation
+import xvt.recovery
 import xvt.workflow
 from xvt.errors import ExitCode, InternalError, UserInputError
 from xvt.events import Event, EventType
@@ -35,6 +37,7 @@ from xvt.pipeline import (
     prepare_agent_semantic_review,
     prepare_agent_translation,
     prepare_source_review,
+    resegment_translation,
     resume_job,
     retranslate_cues,
     run_local_transcription,
@@ -479,9 +482,11 @@ class WorkflowTest(unittest.TestCase):
             def fake_transcribe(_input, _output, *, workflow_config, **_kwargs):
                 # 真实 run_transcription 会把 workflow 目标固化进 Job；桩必须同样落盘，
                 # 否则 _record_burn_fingerprint 读不到持久化目标会静默跳过 proof 登记。
+                # 源字幕同样照真实转写腿落盘并登记：完成终检要求它们 checksum 有效。
                 job.config["workflow"] = workflow_config
-                save_job(job)
-                return job
+                job_file = save_job(job)
+                _write_source_leg_artifacts(job_file)
+                return load_job(job_file)
 
             def fake_translate(job_file, **_kwargs):
                 # 翻译桩只避开真实 API：译文 cue / 两份 SRT / 译文 QA 报告照真实运行落盘并登记。
@@ -593,12 +598,22 @@ class WorkflowTest(unittest.TestCase):
     def test_external_translation_skips_provider(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             job = create_job("/tmp/video.mp4", directory)
+            # 源字幕落盘之后，导入前的只读谓词会真的读这份译文字幕、核对能否套回源 cue，
+            # 所以它必须是一个存在且与源 cue 对得上的文件，而不是一条假路径。
+            source_subtitles = Path(directory) / "source.srt"
+            source_subtitles.write_text(_SOURCE_SRT_TEXT, encoding="utf-8")
+            translation_subtitles = Path(directory) / "translated.srt"
+            translation_subtitles.write_text(
+                "1\n00:00:00,000 --> 00:00:02,000\n你好世界。\n", encoding="utf-8"
+            )
 
             def fake_transcribe(_input, _output, *, workflow_config, **_kwargs):
-                # 真实 run_transcription 会把 workflow 目标固化进 Job；桩同口径落盘。
+                # 真实 run_transcription 会把 workflow 目标固化进 Job，并写出、登记源字幕；
+                # 桩同口径落盘（完成终检要求源字幕 checksum 有效）。
                 job.config["workflow"] = workflow_config
-                save_job(job)
-                return job
+                job_file = save_job(job)
+                _write_source_leg_artifacts(job_file)
+                return load_job(job_file)
 
             def fake_apply(job_file, _subtitles, **_kwargs):
                 # 导入译文的真实副作用：译文 cue、两份 SRT 与译文 QA 报告全部落盘并登记。
@@ -616,8 +631,8 @@ class WorkflowTest(unittest.TestCase):
                     WorkflowOptions(
                         input="/tmp/video.mp4",
                         output=directory,
-                        subtitles="/tmp/source.srt",
-                        translation_subtitles="/tmp/translated.srt",
+                        subtitles=source_subtitles,
+                        translation_subtitles=translation_subtitles,
                         target_language="zh-CN",
                     )
                 )
@@ -1015,49 +1030,6 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("workflow_waiting", [event.type for event in events])
             self.assertNotIn("workflow_completed", [event.type for event in events])
             proof.assert_not_called()
-
-    def test_continue_does_not_duplicate_current_burn(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            job = create_job(
-                "/tmp/video.mp4",
-                directory,
-                {
-                    "workflow": {
-                        "target_language": "zh-CN",
-                        "burn": True,
-                        "burn_fingerprint": "current",
-                    }
-                },
-            )
-            job.stages[StageName.MEDIA_QA].status = StageStatus.SUCCEEDED
-            save_job(job)
-            media_qa = Path(directory) / "media-qa.json"
-            media_qa.write_text('{"status":"pass"}\n', encoding="utf-8")
-            with (
-                patch("xvt.workflow.valid_artifact_path") as valid,
-                patch("xvt.workflow._burn_fingerprint", return_value="current"),
-                patch("xvt.workflow.burn_translated_job") as burn,
-            ):
-                valid.side_effect = lambda _job, kind: (
-                    media_qa
-                    if kind == "media_qa"
-                    else Path(f"/tmp/{kind}")
-                    if kind
-                    in {
-                        "source_cues",
-                        "source_srt",
-                        "translated_cues",
-                        "translated_srt",
-                        "bilingual_srt",
-                        "translated_subtitle_qa",
-                        "burned_video",
-                    }
-                    else None
-                )
-                result = continue_workflow(get_job_file(job))
-
-        self.assertEqual(result.status, "completed")
-        burn.assert_not_called()
 
     def test_burn_proof_registration_emits_artifact_created_event(self) -> None:
         """O6：v2 proof 的登记必须进 JSONL 事件流（AGENTS 不可破坏约束 7）。
@@ -1563,10 +1535,12 @@ class WorkflowTest(unittest.TestCase):
     def test_source_only_workflow_reports_source_subtitle_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             job = create_job("/tmp/video.mp4", directory)
-            source_srt = get_job_file(job).parent / "source.srt"
-            source_srt.write_text("source", encoding="utf-8")
-            job.artifacts.append(Artifact("source_srt", str(source_srt), file_checksum(source_srt)))
-            save_job(job)
+            # 照真实转写腿落盘并登记 source_cues 与 source_srt：此前只登记 source_srt，
+            # 「完成」对应的 Job 根本没有源 cue。
+            job_file = save_job(job)
+            _write_source_leg_artifacts(job_file)
+            job = load_job(job_file)
+            source_srt = valid_artifact_path(job, "source_srt")
             events = []
             with patch("xvt.workflow.run_transcription", return_value=job):
                 result = run_workflow(
@@ -1715,7 +1689,13 @@ class WorkflowTest(unittest.TestCase):
             job.stages[StageName.INSPECT].status = StageStatus.FAILED
             save_job(job)
             with (
-                patch("xvt.workflow.resume_remote_transcription") as resume_remote,
+                # 桩只避开真实获取与 ASR：源字幕照真实转写腿落盘并登记。
+                patch(
+                    "xvt.workflow.resume_remote_transcription",
+                    side_effect=lambda job_file, **_kwargs: _write_source_leg_artifacts(
+                        Path(job_file)
+                    ),
+                ) as resume_remote,
                 patch("xvt.workflow.resume_job") as resume,
             ):
                 result = continue_workflow(get_job_file(job))
@@ -1723,6 +1703,36 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result.status, "completed")
         resume_remote.assert_called_once()
         resume.assert_not_called()
+
+    def test_completion_guard_rejects_workflow_without_source_subtitles(self) -> None:
+        """T3a：只要求源字幕的 Job，转写腿什么都没产出时不得报完成。
+
+        ``plan_advance_steps`` 不覆盖转写腿，这类 Job 的计划恒为空；终检此前只看计划，
+        于是 ``source_cues`` 根本不存在也照发 ``workflow_completed``。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            job = create_job(
+                "https://youtu.be/abc",
+                directory,
+                {"workflow": {"target_language": None, "burn": False}},
+            )
+            job.stages[StageName.INSPECT].status = StageStatus.FAILED
+            save_job(job)
+            events = []
+            with (
+                patch("xvt.workflow.resume_remote_transcription") as resume_remote,
+                patch("xvt.workflow.resume_job"),
+                self.assertRaises(InternalError) as caught,
+            ):
+                continue_workflow(get_job_file(job), event_sink=events.append)
+
+        resume_remote.assert_called_once()
+        self.assertIn("source_cues", str(caught.exception))
+        self.assertIn("source_srt", str(caught.exception))
+        types = [event.type for event in events]
+        self.assertNotIn("workflow_completed", types)
+        self.assertIn("workflow_failed", types)
 
 
 class TranslationReviewWaitingReasonTest(unittest.TestCase):
@@ -1810,6 +1820,8 @@ class BurnFingerprintArtifactTest(unittest.TestCase):
         cues.write_text("[]", encoding="utf-8")
         source_cues = root / "source-cues.json"
         source_cues.write_text("[]", encoding="utf-8")
+        source_srt = root / "source.srt"
+        source_srt.write_text("", encoding="utf-8")
         translated_srt = root / "translated.srt"
         translated_srt.write_text("", encoding="utf-8")
         bilingual_srt = root / "bilingual.srt"
@@ -1833,6 +1845,7 @@ class BurnFingerprintArtifactTest(unittest.TestCase):
             [
                 Artifact("translated_cues", str(cues), file_checksum(cues)),
                 Artifact("source_cues", str(source_cues), file_checksum(source_cues)),
+                Artifact("source_srt", str(source_srt), file_checksum(source_srt)),
                 Artifact("translated_srt", str(translated_srt), file_checksum(translated_srt)),
                 Artifact("bilingual_srt", str(bilingual_srt), file_checksum(bilingual_srt)),
                 Artifact(
@@ -1848,6 +1861,58 @@ class BurnFingerprintArtifactTest(unittest.TestCase):
         job_file = save_job(job)
         _record_burn_fingerprint(job_file)
         return job_file, burned, candidate
+
+    def test_continue_does_not_duplicate_current_burn(self) -> None:
+        """烧录目标已满足的 Job 上 ``continue`` 报完成，且不重烧。
+
+        此前这条用例把被测谓词 ``valid_artifact_path`` 本身换成返回假路径，再把
+        ``_burn_fingerprint`` 打桩成定值，「完成」对应的 Job 一个产物都没有。这里用
+        真实登记了 v2 proof 的烧录完成 Job，只把 ``burn_translated_job`` 换成断言
+        不被调用的桩。``test_e2e`` 与 planner/status 的用例只断言「判为完成」，没有一条在
+        真实烧录完成的 Job 上跑 ``continue`` 再断言不重烧，所以这条不能删。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            job_file, burned, _candidate = self._relinkable_job(Path(directory))
+            job = load_job(job_file)
+            self.assertEqual(plan_advance_steps(job, require_workflow_config(job)), ())
+            events = []
+            with patch("xvt.workflow.burn_translated_job") as burn:
+                result = continue_workflow(job_file, event_sink=events.append)
+
+            self.assertEqual(result.status, "completed")
+            burn.assert_not_called()
+            self.assertIn(burned, result.artifacts)
+            self.assertEqual(events[-1].type, "workflow_completed")
+
+    def test_burn_satisfied_rejects_checksum_valid_incomplete_v2_proof(self) -> None:
+        """T4：声明 v2 却缺字段的 proof 必须判未完成（fail closed 的最后一道）。
+
+        写入方 ``_record_burn_fingerprint`` 从不写残缺的 proof，所以这一支今天走不到；
+        但删掉它（审查变异 M3）之后全量测试照绿，说明此前零覆盖。指纹字段完好，快路径
+        仍然匹配，挡住它的只有这一支。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            job_file, _burned, _candidate = self._relinkable_job(Path(directory))
+            job = load_job(job_file)
+            config = require_workflow_config(job)
+            # 负向控制：proof 完整时烧录目标已满足。
+            self.assertTrue(_burn_satisfied(job, config))
+            proof_path = valid_artifact_path(job, "burn_fingerprint")
+            assert proof_path is not None
+            proof = json.loads(proof_path.read_text(encoding="utf-8"))
+            self.assertEqual(proof["version"], 2)
+            del proof["source_media_checksum"]
+            proof_path.write_text(json.dumps(proof), encoding="utf-8")
+            _register_artifact(job, "burn_fingerprint", proof_path)
+            save_job(job)
+
+            job = load_job(job_file)
+            self.assertIsNotNone(valid_artifact_path(job, "burn_fingerprint"))
+            self.assertEqual(_stored_burn_fingerprint(job), proof["fingerprint"])
+            self.assertFalse(_burn_satisfied(job, config))
+            self.assertIn("burn", plan_advance_steps(job, config))
 
     def test_record_writes_artifact_and_clears_workflow_key(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -2536,6 +2601,110 @@ class BurnFingerprintArtifactTest(unittest.TestCase):
         self.assertEqual(plan.category, "retryable")
         self.assertNotIn("relink-burned-output", plan.primary_command or "")
         self.assertIn("continue", plan.primary_command or "")
+
+    # N2：relink 拒绝时必须说出真正的原因。远程 Job 的 source_video 内容被改写后，指纹
+    # 本身并没有过期（远程媒体在指纹里的身份是**登记的** checksum），是源媒体内容无法
+    # 核验；此前一律报成 "fingerprint is stale"。下面一组钉住新文案、判定顺序，以及
+    # 「源媒体只读一遍」。
+
+    @staticmethod
+    def _counting_hash(path_of_interest: Path):
+        """包住真实哈希实现，统计 ``path_of_interest`` 被真正读出来哈希的次数。"""
+
+        calls: list[Path] = []
+        real = xvt.recovery._hash_file
+
+        def counting(path: Path) -> str:
+            if Path(path).resolve() == path_of_interest.resolve():
+                calls.append(Path(path))
+            return real(path)
+
+        return calls, patch("xvt.recovery._hash_file", side_effect=counting)
+
+    @staticmethod
+    def _make_fingerprint_stale(job_file: Path) -> None:
+        """改写译文 cue 并重新登记：烧录指纹按新的译文 checksum 重算，真的过期。"""
+
+        job = load_job(job_file)
+        cues = valid_artifact_path(job, "translated_cues")
+        assert cues is not None
+        cues.write_text('[{"changed": true}]', encoding="utf-8")
+        _register_artifact(job, "translated_cues", cues)
+        save_job(job)
+
+    def test_relink_names_unverifiable_remote_source_media(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file, burned, source = self._remote_relinkable_job(root)
+            burned.unlink()
+            source.write_bytes(b"rewritten-content")
+            calls, hashing = self._counting_hash(source)
+            original_valid = xvt.workflow.valid_artifact_path
+            source_video_lookups: list[str] = []
+
+            def counting_valid(job, kind):
+                if kind == "source_video":
+                    source_video_lookups.append(kind)
+                return original_valid(job, kind)
+
+            with (
+                hashing,
+                patch("xvt.workflow.valid_artifact_path", side_effect=counting_valid),
+                self.assertRaises(UserInputError) as caught,
+            ):
+                relink_burned_output(job_file, root / "saved.mp4")
+
+        message = str(caught.exception)
+        self.assertIn("source media content cannot be verified", message)
+        self.assertIn("continue", message)
+        self.assertNotIn("fingerprint is stale", message)
+        self.assertEqual(len(source_video_lookups), 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_relink_still_reports_stale_fingerprint_with_intact_remote_source(self) -> None:
+        """负向控制一：源媒体完好、指纹真的过期时，照旧报指纹过期。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file, burned, _source = self._remote_relinkable_job(root)
+            burned.unlink()
+            self._make_fingerprint_stale(job_file)
+
+            with self.assertRaisesRegex(UserInputError, "fingerprint is stale"):
+                relink_burned_output(job_file, root / "saved.mp4")
+
+    def test_relink_reports_stale_fingerprint_before_unverifiable_source(self) -> None:
+        """负向控制二：指纹过期且源媒体同时失效时，先报更上游的指纹过期。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file, burned, source = self._remote_relinkable_job(root)
+            burned.unlink()
+            self._make_fingerprint_stale(job_file)
+            source.write_bytes(b"rewritten-content")
+
+            with self.assertRaises(UserInputError) as caught:
+                relink_burned_output(job_file, root / "saved.mp4")
+
+        self.assertIn("fingerprint is stale", str(caught.exception))
+        self.assertNotIn("cannot be verified", str(caught.exception))
+
+    def test_relink_hashes_local_source_media_once_on_checksum_fallback(self) -> None:
+        """本地媒体只动了元数据：指纹走内容 checksum 回退放行，源媒体只读一遍。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            job_file, burned, candidate = self._relinkable_job(root)
+            burned.unlink()
+            media = root / "video.mp4"
+            stat = media.stat()
+            os.utime(media, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+            calls, hashing = self._counting_hash(media)
+
+            with hashing:
+                self.assertEqual(relink_burned_output(job_file, candidate), candidate.resolve())
+
+        self.assertEqual(len(calls), 1)
 
     def test_relink_burned_output_rejects_copied_job_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -3861,6 +4030,150 @@ class SourceCuesRegenerationInvalidationTest(unittest.TestCase):
             self.assertIs(job.stages[StageName.TRANSLATE].status, StageStatus.PENDING)
             self.assertIn("translate", plan_advance_steps(job, require_workflow_config(job)))
 
+    # T5：重分段与源文修订之后的跨命令测试。两条命令各自的失效闭包早有单测，但此前没有
+    # 一条在它们之后跑 status / continue，证明「换了源 cue 的 Job 会重新翻译、产物对应
+    # 新的 cue，而不是拿旧译文判完成」。桩同样只替掉 ASR、翻译 API 与 FFmpeg。
+
+    @staticmethod
+    def _recording_translate_batch(text: str):
+        """翻译 API 桩：记下每批送出的 (id, 源文)，按 id 返回同一句译文。"""
+
+        seen: list[tuple[int, str]] = []
+
+        def translate(batch, _config, **_kwargs):
+            seen.extend((item.id, item.source_text) for item in batch.items)
+            return {item.id: text for item in batch.items}
+
+        return seen, translate
+
+    @staticmethod
+    def _cue_timeline(job: Job, kind: str) -> list[tuple[int, int, int]]:
+        path = valid_artifact_path(job, kind)
+        assert path is not None, kind
+        return [(cue.id, cue.start_ms, cue.end_ms) for cue in load_cues(path)]
+
+    def test_continue_retranslates_resegmented_source_cues(self) -> None:
+        words = tuple(
+            Word(("" if index == 0 else " ") + token, index * 500, index * 500 + 400, 0.9)
+            for index, token in enumerate(("This", "subtitle", "needs", "splitting"))
+        )
+        transcript = Transcript(language="en", engine="mlx", words=words)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            with self._asr(media, MagicMock(return_value=transcript)):
+                job_file = get_job_file(run_local_transcription(media, root))
+            job = load_job(job_file)
+            set_workflow_config(
+                job,
+                WorkflowConfig(
+                    target_language="zh-CN",
+                    provider="api",
+                    base_url="https://provider.example.com/v1",
+                    model="model-a",
+                ),
+            )
+            save_job(job)
+            # 每个切点都违反行首禁则，展示换行切不开，只能靠重分段（与
+            # test_pipeline_resegment 同一个构造）。
+            with (
+                patch.dict("os.environ", _API_ENV),
+                patch("xvt.pipeline.translation.translate_batch", return_value={1: "ー" * 19}),
+            ):
+                self.assertEqual(continue_workflow(job_file).status, "completed")
+
+            self.assertTrue(resegment_translation(job_file).changed)
+            job = load_job(job_file)
+            resegmented = self._cue_timeline(job, "source_cues")
+            self.assertEqual(len(resegmented), 2)
+            with patch.dict("os.environ", _API_ENV):
+                plan = build_recovery_plan(job_file)
+            self.assertEqual(plan.category, "retryable")
+            self.assertEqual(plan.advance_steps, ("translate",))
+            self.assertIn("continue", plan.primary_command or "")
+
+            seen, translate = self._recording_translate_batch("短句")
+            with (
+                patch.dict("os.environ", _API_ENV),
+                patch("xvt.pipeline.translation.translate_batch", side_effect=translate),
+            ):
+                result = continue_workflow(job_file)
+
+            job = load_job(job_file)
+            self.assertEqual(result.status, "completed")
+            # 不复用旧批次：两条新 cue 都真的送去翻译了一遍。
+            self.assertEqual([cue_id for cue_id, _text in seen], [1, 2])
+            self.assertEqual(self._cue_timeline(job, "translated_cues"), resegmented)
+            self.assertEqual(plan_advance_steps(job, require_workflow_config(job)), ())
+
+    def test_continue_retranslates_and_reburns_after_source_review_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            with self._asr(media, MagicMock(return_value=_ORIGINAL_TRANSCRIPT)):
+                job_file = get_job_file(run_local_transcription(media, root))
+            job = load_job(job_file)
+            set_workflow_config(
+                job,
+                WorkflowConfig(
+                    target_language="zh-CN",
+                    provider="api",
+                    base_url="https://provider.example.com/v1",
+                    model="model-a",
+                    burn=True,
+                ),
+            )
+            save_job(job)
+            burned = root / "burned.mp4"
+
+            def burn_side_effect(job_file, **_kwargs):
+                return _complete_burn_artifacts(job_file, burned)
+
+            with (
+                patch.dict("os.environ", _API_ENV),
+                patch("xvt.pipeline.translation.translate_batch", return_value={1: "你好。"}),
+                patch("xvt.workflow.burn_translated_job", side_effect=burn_side_effect),
+            ):
+                self.assertEqual(continue_workflow(job_file).status, "completed")
+            self.assertIsNotNone(valid_artifact_path(load_job(job_file), "burn_fingerprint"))
+
+            response = prepare_source_review(job_file, [1])
+            payload = json.loads(response.read_text(encoding="utf-8"))
+            payload["items"][0]["text"] = "Goodbye."
+            response.write_text(json.dumps(payload), encoding="utf-8")
+            apply_source_review_fixes(job_file, response)
+
+            job = load_job(job_file)
+            config = require_workflow_config(job)
+            # 烧录 proof 随源文修订一并清除，计划同时要求重译与重烧。
+            self.assertFalse(self._registered(job, "burn_fingerprint"))
+            self.assertEqual(plan_advance_steps(job, config), ("translate", "burn"))
+            with patch.dict("os.environ", _API_ENV):
+                plan = build_recovery_plan(job_file)
+            self.assertEqual(plan.category, "retryable")
+            self.assertEqual(plan.advance_steps, ("translate", "burn"))
+
+            seen, translate = self._recording_translate_batch("再见。")
+            with (
+                patch.dict("os.environ", _API_ENV),
+                patch("xvt.pipeline.translation.translate_batch", side_effect=translate),
+                patch("xvt.workflow.burn_translated_job", side_effect=burn_side_effect) as burn,
+            ):
+                result = continue_workflow(job_file)
+
+            job = load_job(job_file)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(seen, [(1, "Goodbye.")])
+            burn.assert_called_once()
+            self.assertEqual(
+                self._cue_timeline(job, "translated_cues"),
+                self._cue_timeline(job, "source_cues"),
+            )
+            self.assertIsNotNone(valid_artifact_path(job, "burn_fingerprint"))
+            self.assertEqual(plan_advance_steps(job, config), ())
+
 
 class StaleAgentManifestPlanTest(unittest.TestCase):
     """F3：批次 manifest 失效时，端到端 Job 必须拿到可推进的出口而不是死等。
@@ -4023,38 +4336,26 @@ class AwaitStepsCoverageTest(unittest.TestCase):
     O7a：`AWAIT_STEPS` 是手写集合，而步骤名散在 `plan_advance_steps` 的各条 return 里。
     漏加一个新等待步骤，`recovery` 的让路判定（`workflow_steps[0] in AWAIT_STEPS`）与
     统一 `xvt apply` 的路由会同时静默失效——两处都只是「不命中」，不报错。
-    这里用 ast 取 planner 各条 `return` 的字符串字面量（含元组里的）与 `steps.append`
-    的字面量，凡以 `await_` 开头的都必须在 `AWAIT_STEPS` 里；反向也核，避免清单里
-    留下再也不会出现的死条目。
+    这里用 ast 取 planner 函数体里**所有**以 `await_` 开头的字符串常量（docstring 除外，
+    不限定出现在 return 还是 append 里），都必须在 `AWAIT_STEPS` 里；反向也核，避免清单里
+    留下再也不会出现的死条目。已知不覆盖：拆进 helper 函数的 return 与模块常量引用都收集
+    不到，本守卫只看 `plan_advance_steps` 自己的函数体。
     """
 
+    @classmethod
+    def _planner_await_step_names(cls) -> set[str]:
+        # 与满足度闸门守卫共用 ``_await_occurrences`` 这一份收集范围，免得两份内联收集
+        # 逻辑各自漂移（此前这里有自己的一份，收集范围同样偏窄）。
+        return cls._await_literals(cls._planner_function())
+
     @staticmethod
-    def _planner_await_step_names() -> set[str]:
+    def _planner_function() -> ast.FunctionDef:
         source = Path(xvt.workflow.__file__).read_text(encoding="utf-8")
-        function = next(
+        return next(
             node
             for node in ast.parse(source).body
             if isinstance(node, ast.FunctionDef) and node.name == "plan_advance_steps"
         )
-        literals: set[str] = set()
-        for node in ast.walk(function):
-            # 步骤名只有两条出路：直接 return（可能包在元组/tuple() 里），或先 append
-            # 进 steps 再统一 return tuple(steps)。两条都收，免得改写形式就绕过守卫。
-            if isinstance(node, ast.Return) and node.value is not None:
-                sources: list[ast.AST] = [node.value]
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "append"
-            ):
-                sources = list(node.args)
-            else:
-                continue
-            for root in sources:
-                for child in ast.walk(root):
-                    if isinstance(child, ast.Constant) and isinstance(child.value, str):
-                        literals.add(child.value)
-        return {name for name in literals if name.startswith("await_")}
 
     def test_planner_await_steps_are_all_declared(self) -> None:
         planner_steps = self._planner_await_step_names()
@@ -4080,31 +4381,46 @@ class AwaitStepsCoverageTest(unittest.TestCase):
         )
 
     @staticmethod
-    def _await_literals(node: ast.AST, *, skip: ast.AST | None = None) -> set[str]:
-        """收集子树里出现的 ``await_*`` 步骤名；``skip`` 指向的子树整体跳过。"""
+    def _await_occurrences(node: ast.AST, *, skip: ast.AST | None = None) -> Counter[str]:
+        """统计子树里**所有** ``await_*`` 字符串常量的出现次数，不限定出现位置。
 
-        literals: set[str] = set()
+        此前只收 ``return`` 与 ``.append/.extend/.insert`` 里的字面量，``steps += [...]``、
+        先赋给变量再 return 变量都能绕过去；现在凡是出现在子树里的 ``await_`` 字符串常量
+        都计入。唯一排除的是独立字符串语句 ``Expr(Constant(str))``——函数与嵌套函数的
+        docstring 都是这种形式，文档里提到步骤名不该算作一次出现。``skip`` 指向的子树
+        整体跳过。
+
+        **已知不覆盖**：把 return 拆进 helper 函数之后，helper 里的步骤名收集不到；引用
+        模块常量（``return (SOME_AWAIT_STEP,)``）同样收集不到，因为函数体里没有字面量。
+        这里只看 ``plan_advance_steps`` 自己的函数体，不做跨函数、跨作用域分析。
+        """
+
+        occurrences: Counter[str] = Counter()
         stack: list[ast.AST] = [node]
         while stack:
             current = stack.pop()
             if current is skip:
                 continue
-            sources: list[ast.AST] = []
-            if isinstance(current, ast.Return) and current.value is not None:
-                sources = [current.value]
-            elif (
-                isinstance(current, ast.Call)
-                and isinstance(current.func, ast.Attribute)
-                and current.func.attr == "append"
+            if (
+                isinstance(current, ast.Expr)
+                and isinstance(current.value, ast.Constant)
+                and isinstance(current.value.value, str)
             ):
-                sources = list(current.args)
-            for root in sources:
-                for child in ast.walk(root):
-                    if isinstance(child, ast.Constant) and isinstance(child.value, str):
-                        if child.value.startswith("await_"):
-                            literals.add(child.value)
+                continue
+            if (
+                isinstance(current, ast.Constant)
+                and isinstance(current.value, str)
+                and current.value.startswith("await_")
+            ):
+                occurrences[current.value] += 1
             stack.extend(ast.iter_child_nodes(current))
-        return literals
+        return occurrences
+
+    @classmethod
+    def _await_literals(cls, node: ast.AST, *, skip: ast.AST | None = None) -> set[str]:
+        """收集子树里出现的 ``await_*`` 步骤名；``skip`` 指向的子树整体跳过。"""
+
+        return set(cls._await_occurrences(node, skip=skip))
 
     def test_await_steps_state_their_position_against_the_satisfied_gate(self) -> None:
         """每个等待步骤都必须就「会不会被『译文目标已满足』盖掉」表态。
@@ -4113,14 +4429,17 @@ class AwaitStepsCoverageTest(unittest.TestCase):
         `not translation_satisfied` 分支里的等待 return 根本不会被求值，planner 返回空
         计划，status / continue / batch-continue 一起报完成。要么写一条满足度判定之前的
         早退，要么登记进 ``workflow._SATISFIED_GATED_AWAIT_STEPS`` 并说明理由。
+
+        第二道是**按次数**的：上面那张表按名字去重，一个名字只要在早退里出现过，闸门内
+        任意多条同名 return 都会被免检，而它们的谓词可能根本不同。所以闸门内与早退同名的
+        步骤，在闸门内的出现次数（任何位置的字符串常量，docstring 除外）必须与
+        ``workflow._EARLY_COVERED_GATED_AWAIT_STEPS`` 完全一致；多一条或少一条都红，逼着
+        改动的人回到登记表那条注释前重新说明为什么安全。AST 判不了两个谓词是否等价，这里
+        只逼表态。已知不覆盖：拆进 helper 函数的 return 与模块常量引用都收集不到（见
+        ``_await_occurrences``）。
         """
 
-        source = Path(xvt.workflow.__file__).read_text(encoding="utf-8")
-        function = next(
-            node
-            for node in ast.parse(source).body
-            if isinstance(node, ast.FunctionDef) and node.name == "plan_advance_steps"
-        )
+        function = self._planner_function()
         gate = next(
             (
                 node
@@ -4137,7 +4456,8 @@ class AwaitStepsCoverageTest(unittest.TestCase):
         )
         assert gate is not None
         early = self._await_literals(function, skip=gate)
-        gated = self._await_literals(gate) - early
+        gated_occurrences = self._await_occurrences(gate)
+        gated = set(gated_occurrences) - early
 
         self.assertEqual(
             gated,
@@ -4150,6 +4470,14 @@ class AwaitStepsCoverageTest(unittest.TestCase):
         self.assertTrue(
             early,
             "满足度判定之前一条早退都没有，整轮/局部等待会重新被『已满足』短路",
+        )
+        early_covered = {name: count for name, count in gated_occurrences.items() if name in early}
+        self.assertEqual(
+            early_covered,
+            dict(xvt.workflow._EARLY_COVERED_GATED_AWAIT_STEPS),
+            "闸门内与早退同名的等待步骤，出现次数必须与 "
+            "workflow._EARLY_COVERED_GATED_AWAIT_STEPS 完全一致；计数变了就回到那张表，"
+            "为新增或删掉的那条 return 说明它为什么被早退覆盖或与早退对应",
         )
 
 

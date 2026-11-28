@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,22 @@ _SATISFIED_GATED_AWAIT_STEPS: frozenset[str] = frozenset(
         "await_translation_review",
     }
 )
+
+# 闸门**内**与早退**同名**的等待 return / append / extend / insert 的出现次数表态表。
+# 上面那张表按名字去重：一个名字只要在早退里出现过一次，闸门内任意多条同名 return 都会
+# 被免检，而它们的谓词可能根本不同。这里按次数登记，并为每一条写明为什么被早退覆盖或
+# 与早退对应。闸门内新增或删掉一条同名 return，计数就会变，守卫随之变红，逼着改动的人
+# 回到这里重新说明为什么安全（AST 判不了两个谓词是否等价，所以只逼表态）。同上表，只供
+# ``tests/test_workflow.py::AwaitStepsCoverageTest`` 读取，不参与任何运行时判定。
+_EARLY_COVERED_GATED_AWAIT_STEPS: Mapping[str, int] = {
+    # 两条：
+    # 1. ``agent_translate_and_polish_waiting`` 那条：被满足度之前的
+    #    ``agent_full_translation_waiting`` 早退覆盖——translate_and_polish 的 manifest
+    #    就是 ``translation_batches``，译文已满足时那条早退照样接得住这次等待；
+    # 2. ``elif agent_full_translation_waiting(job)`` 那条：就是那条早退在「译文未满足」
+    #    一侧的对应分支，谓词同为 ``agent_full_translation_waiting``。
+    "await_agent_translation": 2,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,8 +496,16 @@ def _burn_fingerprint_satisfied(job: Job, config: WorkflowConfig) -> bool:
     **内容 checksum 回退**：快路径判不匹配时，再查一次「源媒体内容是不是其实没变」。
     不带 ``-p`` 的 ``cp``、不带 ``-a`` 的 ``rsync``、备份还原和一次 ``touch`` 都只动
     文件元数据，此前它们会让一个内容上完全有效的完成态被判失效，代价是整段重编码。
-    回退只在这条**本来就要报失效**的分支上多哈希一次源媒体——那条分支的后果是重新
-    编码整部视频，一次哈希远比它便宜。
+    回退在快路径失配时多哈希一次源媒体——那条分支原本的后果是重新编码整部视频，一次
+    哈希远比它便宜。
+
+    **``relink-source-media`` 之后这是稳态成本，不是一次性的**：该命令只改
+    ``burn_media``，proof 登记的仍是旧路径的身份，快路径从此永久失配，之后每一次
+    ``status`` / ``continue`` 都会走回退、整份哈希一遍（可能是 GB 级的）源媒体，而回退
+    的结论是判**有效**——这条分支在这个稳态下并不是「本来就要报失效」。暂不消除它：
+    要消除就得在 relink 时用新路径身份重签 v2 proof，而 proof 是不可破坏约束 7 点名的
+    重新关联授权凭据，不为一项性能代价去改写它。用户可见的影响只有搬家之后 ``status``
+    变慢，耗时与源媒体大小成正比。
 
     回退要求三条**全部**成立，否则照旧判失效（fail closed）：
 
@@ -698,7 +723,24 @@ def relink_burned_output(
             f"burned video cannot be relinked while its source media is missing: {missing_media}"
         )
     # 与 status 侧的唯一差异是这里必须哈希并比对源媒体内容：写入登记前 fail closed。
-    if not _burn_proof_fingerprint_matches(job, config, proof, require_source_media=True):
+    # 拆成三步，与一次 ``require_source_media=True`` 的比对判定等价，只是把失败原因分开：
+    # 远程 Job 的 ``source_video`` 被改写时指纹本身没过期，是源媒体内容无法核验。顺序
+    # 不能换——两者同时不成立时先报更上游的指纹过期。三步包在一个只读 checksum 作用域
+    # 里：指纹走内容 checksum 回退时第 1 步已经哈希过源媒体，第 2 步复用那次结果，
+    # 源媒体只读一遍。作用域内不写任何产物。
+    with readonly_checksum_scope():
+        if not _burn_proof_fingerprint_matches(job, config, proof, require_source_media=False):
+            raise UserInputError("burned video cannot be relinked because its fingerprint is stale")
+        source_media_checksum = _burn_source_media_checksum(job, config)
+    if source_media_checksum is None:
+        # 本地媒体文件不在的情况已被上面拦下，文件在时一定算得出 checksum；能走到这里
+        # 的只有登记的 source_video 缺失或 checksum 失效的远程 Job。
+        raise UserInputError(
+            "burned video cannot be relinked because its source media content cannot be "
+            "verified (the registered source_video is missing or its checksum is stale); "
+            "run continue to re-acquire the source media and burn again"
+        )
+    if source_media_checksum != proof["source_media_checksum"]:
         raise UserInputError("burned video cannot be relinked because its fingerprint is stale")
 
     candidate_path = Path(candidate).expanduser()
@@ -1618,12 +1660,25 @@ def _advance_workflow(
     #
     # 与 _current_artifacts 共用一个只读 checksum 作用域：两者都会校验 burned_video，
     # 不共用就要把成品（可能是 GB 级）哈希两遍。作用域内不写任何产物。
+    #
+    # 与「计划为空」并列的第二条：源字幕必须 checksum 有效。``plan_advance_steps`` 不覆盖
+    # 转写腿，只要求源字幕的 Job（无目标语言、不烧录）计划恒为空，单靠第一条会在
+    # ``source_cues`` 根本不存在时照样报完成。任何工作流目标都以源字幕为前提：纯字幕
+    # Job、导入译文的 Job 也都有 ``source_cues`` 与 ``source_srt``。
     with readonly_checksum_scope():
         remaining = plan_advance_steps(job, config)
         if remaining:
             raise InternalError(
                 "workflow reported completion while the planner still lists advance steps: "
                 + ", ".join(remaining)
+            )
+        missing_source = [
+            kind for kind in ("source_cues", "source_srt") if valid_artifact_path(job, kind) is None
+        ]
+        if missing_source:
+            raise InternalError(
+                "workflow reported completion without checksum-valid source subtitles: "
+                + ", ".join(missing_source)
             )
         artifacts = _current_artifacts(job)
     if event_sink:
