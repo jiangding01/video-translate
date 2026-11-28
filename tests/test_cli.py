@@ -425,6 +425,17 @@ class CliTest(unittest.TestCase):
         self.assertIn("重新执行原 preview 命令", failure)
         self.assertNotIn("xvt verify", failure)
 
+    def test_burn_maps_software_flag_to_a_tri_state(self) -> None:
+        for argv, expected in (([], None), (["--software"], False)):
+            with self.subTest(argv=argv):
+                with patch(
+                    "xvt.cli.burn_translated_job", return_value=Path("/tmp/burned.mp4")
+                ) as burn:
+                    return_code = main(["burn", "/tmp/job.json", *argv])
+
+                self.assertEqual(return_code, 0)
+                self.assertIs(burn.call_args.kwargs["hardware_encoding"], expected)
+
     def test_preview_leaves_encoding_unspecified_without_software_flag(self) -> None:
         with patch(
             "xvt.cli.preview_translated_job", return_value=Path("/tmp/preview.mp4")
