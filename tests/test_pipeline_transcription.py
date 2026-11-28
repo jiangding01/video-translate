@@ -9,13 +9,14 @@ import unittest
 from dataclasses import asdict
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from xvt.align import AlignmentResult
+from xvt.artifacts import ArtifactKind, downstream_of
 from xvt.cli import main
 from xvt.download import RemoteMediaInfo
 from xvt.events import Event
-from xvt.job_store import create_job, get_job_file, load_job, save_job
+from xvt.job_store import create_job, get_job_directory, get_job_file, load_job, save_job
 from xvt.media import MediaInfo
 from xvt.models import Artifact, Cue, StageName, StageStatus, Transcript, Word
 from xvt.pipeline import (
@@ -29,6 +30,8 @@ from xvt.pipeline import (
     run_remote_transcription,
     run_subtitle_transcription,
 )
+from xvt.pipeline.common import artifact_checksum_for
+from xvt.pipeline.transcription.shared import register_source_cues
 from xvt.process import CommandResult
 from xvt.recovery import (
     file_checksum,
@@ -1771,6 +1774,156 @@ class LegacyAcquiredMediaAlignmentTest(unittest.TestCase):
                 ("outside_media", "error"),
                 {(issue["code"], issue["severity"]) for issue in report["issues"]},
             )
+
+
+class RegisterSourceCuesTest(unittest.TestCase):
+    """``register_source_cues``：重新生成的源 cue 与旧登记不同时，单次写盘失效下游。"""
+
+    _INVALIDATED = frozenset(downstream_of(ArtifactKind.SOURCE_CUES)) | {
+        ArtifactKind.SOURCE_REVIEW_REVISION,
+        ArtifactKind.TRANSLATION_RESEGMENTATION,
+        ArtifactKind.TRANSLATION_REVIEW_REVISION,
+    }
+    # 上游与用户输入：重新生成源 cue 不得动它们。
+    _KEPT = (
+        "media_info",
+        "normalized_audio",
+        "word_transcript",
+        "source_candidate_qa",
+        "input_translation_subtitles",
+    )
+    _RESET_STAGES = (StageName.TRANSLATE, StageName.RENDER, StageName.BURN, StageName.MEDIA_QA)
+
+    def _job(self, root: Path, *, with_source_cues: bool = True):
+        job = create_job(
+            str(root / "input.mp4"),
+            root / "output",
+            {"workflow": {"target_language": "zh-CN", "burn_fingerprint": "legacy"}},
+        )
+        artifacts = get_job_directory(job) / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        for kind in sorted(self._INVALIDATED) + list(self._KEPT):
+            path = artifacts / f"{kind}.json"
+            path.write_text(json.dumps({"kind": str(kind)}), encoding="utf-8")
+            job.artifacts.append(Artifact(str(kind), str(path), file_checksum(path)))
+        cues_path = artifacts / "source-cues.json"
+        cues_path.write_text("old", encoding="utf-8")
+        if with_source_cues:
+            job.artifacts.append(Artifact("source_cues", str(cues_path), file_checksum(cues_path)))
+        for stage in self._RESET_STAGES:
+            record = job.stages[stage]
+            record.status = StageStatus.SUCCEEDED
+            record.started_at = "2026-11-28T00:00:00Z"
+            record.completed_at = "2026-11-28T00:00:01Z"
+        save_job(job)
+        return job, cues_path
+
+    def test_first_registration_only_registers(self) -> None:
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            job, cues_path = self._job(Path(directory), with_source_cues=False)
+            kinds_before = [artifact.kind for artifact in job.artifacts]
+            cues_path.write_text("new", encoding="utf-8")
+
+            register_source_cues(job, cues_path, events.append)
+
+            job = load_job(get_job_file(job))
+            self.assertEqual(
+                [artifact.kind for artifact in job.artifacts], [*kinds_before, "source_cues"]
+            )
+            self.assertEqual(artifact_checksum_for(job, "source_cues"), file_checksum(cues_path))
+            self.assertEqual([event.type for event in events], ["artifact_created"])
+            self.assertIs(job.stages[StageName.TRANSLATE].status, StageStatus.SUCCEEDED)
+
+    def test_identical_checksum_does_not_invalidate(self) -> None:
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            job, cues_path = self._job(Path(directory))
+            kinds_before = sorted(artifact.kind for artifact in job.artifacts)
+
+            register_source_cues(job, cues_path, events.append)
+
+            job = load_job(get_job_file(job))
+            self.assertEqual(sorted(artifact.kind for artifact in job.artifacts), kinds_before)
+            self.assertEqual([event.type for event in events], ["artifact_created"])
+            self.assertIs(job.stages[StageName.TRANSLATE].status, StageStatus.SUCCEEDED)
+            self.assertEqual(job.config["workflow"]["burn_fingerprint"], "legacy")
+
+    def test_changed_checksum_invalidates_closure_in_one_write(self) -> None:
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            job, cues_path = self._job(Path(directory))
+            cues_path.write_text("new", encoding="utf-8")
+            save_spy = MagicMock(wraps=save_job)
+            stage_spy = MagicMock()
+
+            with (
+                patch("xvt.pipeline.transcription.shared.save_job", save_spy),
+                patch("xvt.pipeline.common.save_job", save_spy),
+                patch("xvt.pipeline.transcription.shared.set_stage", stage_spy),
+                patch("xvt.pipeline.common.set_stage", stage_spy),
+            ):
+                register_source_cues(job, cues_path, events.append)
+
+            self.assertEqual(save_spy.call_count, 1)
+            stage_spy.assert_not_called()
+            job = load_job(get_job_file(job))
+            self.assertEqual(
+                {artifact.kind for artifact in job.artifacts}, {"source_cues", *self._KEPT}
+            )
+            self.assertEqual(artifact_checksum_for(job, "source_cues"), file_checksum(cues_path))
+            invalidated = [
+                event.data["kind"] for event in events if event.type == "artifact_invalidated"
+            ]
+            self.assertEqual(sorted(invalidated), sorted(str(kind) for kind in self._INVALIDATED))
+            # 先发全部 invalidated，最后才是新 source_cues 的 created。
+            self.assertEqual(
+                [event.type for event in events],
+                ["artifact_invalidated"] * len(invalidated) + ["artifact_created"],
+            )
+            self.assertEqual(events[-1].data["kind"], "source_cues")
+            for stage in self._RESET_STAGES:
+                record = job.stages[stage]
+                self.assertIs(record.status, StageStatus.PENDING, stage)
+                self.assertIsNone(record.started_at)
+                self.assertIsNone(record.completed_at)
+            self.assertNotIn("burn_fingerprint", job.config["workflow"])
+
+    def test_subtitle_job_read_back_does_not_invalidate(self) -> None:
+        """``resume.py`` 纯字幕 Job 的读回再写入口：字节变了、语义没变，不走失效判定。"""
+
+        events: list[Event] = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.srt"
+            source.write_text("1\n00:00:00,000 --> 00:00:01,500\nHello world.\n", encoding="utf-8")
+            job = run_subtitle_transcription(source, root / "output", language="en")
+            cues_path = valid_artifact_path(job, "source_cues")
+            assert cues_path is not None
+            # 紧凑 JSON 模拟旧序列化格式：读回再写会产出字节不同的文件。
+            cues_path.write_text(
+                json.dumps(json.loads(cues_path.read_text(encoding="utf-8"))), encoding="utf-8"
+            )
+            job.artifacts = [
+                Artifact(item.kind, item.path, file_checksum(cues_path))
+                if item.kind == "source_cues"
+                else item
+                for item in job.artifacts
+            ]
+            save_job(job)
+            source_srt = valid_artifact_path(job, "source_srt")
+            assert source_srt is not None
+            source_srt.unlink()
+
+            resume_job(get_job_file(job), event_sink=events.append)
+
+            job = load_job(get_job_file(job))
+            self.assertEqual(
+                [event.data["kind"] for event in events if event.type == "artifact_invalidated"],
+                [],
+            )
+            self.assertIsNotNone(valid_artifact_path(job, "source_srt"))
+            self.assertIsNotNone(valid_artifact_path(job, "subtitle_qa"))
 
 
 if __name__ == "__main__":

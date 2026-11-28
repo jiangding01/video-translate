@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- **源 cue 被重新生成出不同内容后，`continue` / `resume` 不再把旧时间轴的译文当成已完成。** 此前源 cue 文件丢失、转写腿重新生成之后，旧译文、渲染与烧录成品仍被判有效，`status` 报完成，成品却绑定着旧时间轴。现在新内容与旧登记不同时，会失效译文、渲染、烧录成品等完整下游并复位相关阶段：API 模式接着付费重译，Agent 模式停在 `awaiting_input`。做过源文修订、重分段或译文人工修订的 Job，这些修订会随旧源 cue 一起失效（有 `artifact_invalidated` 事件留痕）。只是把一份有效源 cue 读回再写不受影响。
+
 - **源媒体不在了或被改写时，`status` 不再推荐一条必然失败的 `relink-burned-output`。** 此前只要烧录成品被移走、v2 proof 有效就推荐它，而命令本体还要核对源媒体：远程 Job 的 `source_video` 被删或内容被改写时，用户照做只会得到报错。现在远程 Job 落到可重试、推荐 `continue`（重新下载并重烧）。
 - **下载进度遇到缺失的已下载字节数时报「未知」，不再倒退成 0%。** yt-dlp 偶发给出 null 或缺键，此前被当成「已下载 0 字节」，进度条会当场归零；现在进度百分比为 null，字面 0 照常。
 - **`build-translation-context --export-glossary` 不再能盖掉报告自己。** 首次运行时把骨架路径指到 `artifacts/translation-context.json`，会在写入前以退出码 2 拒绝，不写任何文件。

@@ -29,6 +29,7 @@ from xvt.pipeline.transcription.shared import (
     _run_source_subtitle_qa,
     _segmentation_config,
     platform_manual_subtitle_languages,
+    register_source_cues,
 )
 from xvt.process import run_command
 from xvt.qa import check_subtitles
@@ -431,7 +432,7 @@ def _process_adaptive_media(
 
         cues_path = artifacts_directory / "source-cues.json"
         write_json(cues_path, [asdict(cue) for cue in cues])
-        add_artifact(job, "source_cues", cues_path, event_sink)
+        register_source_cues(job, cues_path, event_sink)
         _record_source_selection(
             job,
             strategy=strategy,
@@ -566,12 +567,25 @@ def _finish_subtitle_job(
     cues: list[Cue],
     *,
     event_sink: EventSink | None,
+    regenerated: bool,
     record_source_selection: bool = False,
 ) -> Job:
+    """登记纯字幕 Job 的 source cues，再跑源字幕 QA 与源 SRT 渲染。
+
+    ``regenerated`` 由调用方显式声明、刻意不设默认值（漏传直接 ``TypeError``）：
+    本函数同时被「读回一份 checksum 有效的源 cue 再写」与「从输入字幕重新解析」两类
+    调用方共用，函数内没有能区分两者的条件。
+    """
     artifacts_directory = get_job_directory(job) / "artifacts"
     cues_path = artifacts_directory / "source-cues.json"
     write_json(cues_path, [asdict(cue) for cue in cues])
-    add_artifact(job, "source_cues", cues_path, event_sink)
+    if regenerated:
+        register_source_cues(job, cues_path, event_sink)
+    else:
+        # 读回再写：内容来自一份 checksum 有效的源 cue，语义上没有变，不走失效判定。
+        # 按字节比较的话，将来只要改了 Cue 的字段或序列化格式，所有老 Job 都会被
+        # 整片重译、重烧。
+        add_artifact(job, "source_cues", cues_path, event_sink)
     if record_source_selection:
         _record_source_selection(
             job,
@@ -683,6 +697,8 @@ def run_subtitle_transcription(
         job,
         cues,
         event_sink=event_sink,
+        # 首次转写：没有旧登记，register_source_cues 只做登记。
+        regenerated=True,
         record_source_selection=True,
     )
 
