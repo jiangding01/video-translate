@@ -11,19 +11,27 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from xvt.artifacts import ArtifactKind, downstream_of
 from xvt.config import DEFAULT_SEGMENTATION_PRESET
 from xvt.download import RemoteMediaInfo, select_subtitle_language
 from xvt.events import EventSink, EventType, create_event, job_event_fields
-from xvt.job_store import get_job_directory, get_job_file
+from xvt.job_store import get_job_directory, get_job_file, save_job
 from xvt.media import MediaInfo
-from xvt.models import Cue, Job, StageName, StageStatus
-from xvt.pipeline.common import add_artifact, artifact_checksum_for, set_stage, write_json
+from xvt.models import Artifact, Cue, Job, StageName, StageStatus
+from xvt.pipeline.common import (
+    add_artifact,
+    artifact_checksum_for,
+    checksum,
+    set_stage,
+    write_json,
+)
 from xvt.pipeline.review import complete_qa_stage
 from xvt.qa import check_subtitles
 from xvt.recovery import valid_artifact_path
 from xvt.segment import SegmentationConfig, segmentation_config_for_preset
 from xvt.source_selection import SourceCandidateEvaluation, SourceCandidateKind, SourceStrategy
 from xvt.subtitles import save_subtitles
+from xvt.workflow_config import clear_burn_fingerprint
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +53,86 @@ def _segmentation_config(job: Job) -> SegmentationConfig:
     return segmentation_config_for_preset(
         str(job.config.get("segmentation_preset", DEFAULT_SEGMENTATION_PRESET))
     )
+
+
+# 重新生成的源 cue 与旧登记不同时要摘掉的产物：source_cues 的完整下游闭包一项都不扣
+# （source_srt / subtitle_qa / source_selection 由转写腿紧接着重新产出；源 QA 不放行而
+# 提前 return 时它们留空，下一次 continue 会重跑转写腿，这才是 fail closed），再并入
+# 三项绑定旧源 cue 的用户意图记录——留着就是 status / verify 里的假证据。
+# 与 rebuild-source、重分段同口径；input_translation_subtitles 是用户输入，照旧保留。
+_REGENERATION_INVALIDATED_KINDS = downstream_of(ArtifactKind.SOURCE_CUES) | {
+    ArtifactKind.SOURCE_REVIEW_REVISION,
+    ArtifactKind.TRANSLATION_RESEGMENTATION,
+    ArtifactKind.TRANSLATION_REVIEW_REVISION,
+}
+
+_REGENERATION_RESET_STAGES = (
+    StageName.TRANSLATE,
+    StageName.RENDER,
+    StageName.BURN,
+    StageName.MEDIA_QA,
+)
+
+
+def register_source_cues(job: Job, path: Path, event_sink: EventSink | None) -> None:
+    """登记**重新生成**的 source cues：转写腿重新产出源时间轴的唯一登记入口。
+
+    没有旧登记（首次转写）或新旧内容 checksum 相等（同一份 words 的确定性重切）时，
+    等同 ``add_artifact``。两者不等时，旧译文、渲染与烧录成品全部绑定的是旧时间轴，
+    必须随之失效，否则 ``continue`` 会拿旧译文判已完成（违反不可破坏约束 1、7）。
+
+    比的是旧的**登记值**而不是旧文件：触发这条路径的正是旧文件丢失或损坏。
+    全部改动在内存里完成后只写一次盘，落盘之后先发 ``artifact_invalidated``、
+    再发新 ``source_cues`` 的 ``artifact_created``；stage 直接改写而不调 ``set_stage``，
+    后者每调一次就写一次盘，会在「已摘掉产物、未复位 stage」之间留下崩溃窗口。
+
+    「读回再写」（内容来自一份 checksum 有效的源 cue）的调用方不走这里，见
+    ``_finish_subtitle_job`` / ``_finish_resumed_source`` 的 ``regenerated`` 参数。
+    """
+
+    previous_checksum = artifact_checksum_for(job, "source_cues")
+    current_checksum = checksum(path)
+    if previous_checksum is None or previous_checksum == current_checksum:
+        add_artifact(job, "source_cues", path, event_sink)
+        return
+
+    invalidated = [
+        artifact for artifact in job.artifacts if artifact.kind in _REGENERATION_INVALIDATED_KINDS
+    ]
+    replacement = Artifact("source_cues", str(path), current_checksum)
+    job.artifacts = [
+        artifact
+        for artifact in job.artifacts
+        if artifact.kind not in _REGENERATION_INVALIDATED_KINDS
+        and artifact.kind != replacement.kind
+    ]
+    job.artifacts.append(replacement)
+    for stage in _REGENERATION_RESET_STAGES:
+        record = job.stages[stage]
+        record.status = StageStatus.PENDING
+        record.started_at = None
+        record.completed_at = None
+        record.error = None
+    clear_burn_fingerprint(job)
+    save_job(job)
+    if event_sink:
+        for artifact in invalidated:
+            event_sink(
+                create_event(
+                    EventType.ARTIFACT_INVALIDATED,
+                    **job_event_fields(job.id, get_job_file(job)),
+                    kind=artifact.kind,
+                    path=artifact.path,
+                )
+            )
+        event_sink(
+            create_event(
+                EventType.ARTIFACT_CREATED,
+                **job_event_fields(job.id, get_job_file(job)),
+                kind=replacement.kind,
+                path=replacement.path,
+            )
+        )
 
 
 def _candidate_from_job(job: Job) -> AcquiredSubtitleCandidate | None:

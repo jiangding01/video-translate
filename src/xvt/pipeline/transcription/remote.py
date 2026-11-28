@@ -48,6 +48,7 @@ from xvt.pipeline.transcription.shared import (
     _render_source_srt,
     _run_source_subtitle_qa,
     _segmentation_config,
+    register_source_cues,
 )
 from xvt.recovery import valid_artifact_path
 from xvt.segment import segment_transcript
@@ -179,7 +180,7 @@ def _process_acquired_media(
 
         cues_path = artifacts_directory / "source-cues.json"
         write_json(cues_path, [asdict(cue) for cue in cues])
-        add_artifact(job, "source_cues", cues_path, event_sink)
+        register_source_cues(job, cues_path, event_sink)
 
         current_stage = StageName.SUBTITLE_QA
         if not _run_source_subtitle_qa(
