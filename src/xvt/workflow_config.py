@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 from xvt.config import (
@@ -109,9 +109,6 @@ class WorkflowConfig:
             if key not in _KNOWN_FIELDS:
                 data[key] = value
         return data
-
-    def with_burn_fingerprint(self, fingerprint: str | None) -> WorkflowConfig:
-        return replace(self, burn_fingerprint=fingerprint)
 
     @classmethod
     def from_dict(cls, data: object) -> WorkflowConfig:

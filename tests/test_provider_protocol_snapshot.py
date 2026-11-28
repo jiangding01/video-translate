@@ -250,7 +250,7 @@ _API_BLANKED_KEYS = frozenset({"job_id"})
 #
 # ``fingerprint``（只在 B 场景抹）：Agent 传输的 manifest fingerprint 是对「含 job_id 的
 # 整份 payload」取 sha256（``translate.agent_translation_manifest_fingerprint`` 与
-# ``semantic._agent_manifest_fingerprint``），B 场景下游的 polish progress / 语义
+# 语义链路同样复用它），B 场景下游的 polish progress / 语义
 # checkpoint 又都复用这个值，因此全链路随 job id 变化。A 场景（API）的 fingerprint
 # （``translation._translation_fingerprint``、``polish._fingerprint``、
 # ``semantic._fingerprint``）payload 里既没有 job id 也没有路径，是纯内容寻址，所以
