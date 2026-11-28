@@ -8,7 +8,7 @@
 
 ## 日期目录
 
-- [2026-10-24](#2026-10-24)（2 条）
+- [2026-10-24](#2026-10-24)（5 条）
 - [2026-10-23](#2026-10-23)（3 条）
 - [2026-10-22](#2026-10-22)（1 条）
 - [2026-10-20](#2026-10-20)（14 条）
@@ -18,6 +18,12 @@
 - [2026-10-04](#2026-10-04)（1 条）
 
 ## 2026-10-24
+
+2026-10-24 **无 Cookie / 非 YouTube 的完整视频下载也做容量预检；B2 剩余层就此收口。** 上一轮的预检只挂在 Cookie YouTube 画质比较路径（靠那条路现成的 `_probe_video` 数据），而无 Cookie / 非 YouTube 的完整视频走直接下载路径、同样 GB 级却零探测。现在新增 `_probe_download_size` 自己探一次，**刻意不复用 `_probe_video`**（后者为画质比较做严格字段校验，非 YouTube 站点过不了；容量预检只要一个大小，不该因元数据形状不同就把下载弄挂），捕获一切失败降级成「未知」跳过预检；探测 flag 照**下载命令**构造（`_probe_video` 在无 Cookie 时总加 `--ignore-config`，直接路径不是），否则量的不是要下的，有用例钉住。`_check_download_space` 入参从 `VideoSelection` 解耦成 `_DownloadSize`，判定一字未改，不新增事件。**剩下两项评估后都不做**：`audio_only` 是 `bestaudio/best`、几十 MB 量级，不值一次网络往返；烧录前估算**只在硬件编码路径有可信依据**（`-b:v` 是我们给的目标码率，可按 码率 × 时长 算），软件编码走 `-crf 18`、码率随内容变，而「用源文件大小当门槛」不成立——源既非上界也非下界（ProRes 源重编码后小得多 → 误拦；已压缩源可能变大 → 漏报），且非 macOS 一律走 CRF、正好没有保护。自查：`_probe_download_size` 的 `except` 初稿把 `TypeError` 也捕了，结果**吞掉了测试桩不接 `timeout` 这个调用约定错误**——6 条受影响的既有用例当时全是绿的，预检被静默跳过而我以为没有影响面。收窄 `except` 后它们如实变红，逐条适配。
+
+2026-10-24 **完整视频下载前先做磁盘容量预检（B2 第一层）。** `download.py` 整条下载前此前没有任何容量估算，而 `REVIEW_FINDINGS_2026_10_17.md:386` 记过真实的「磁盘满导致 stage 永久停在 running」——失败发生在最贵的那一步且状态是坏的。现在 `_probe_video` 把所选格式的登记大小记进 `VideoSelection`，`_download_compared_video` 在选定一侧后、建临时目录前调 `_check_download_space`：不足则发新事件 `download_space_insufficient` 并以 `DependencyError`（退出码 3）失败，一个字节都不下、不留临时目录。门槛按**合并峰值**算（分离格式两份、单文件一份）；大小求和**按 `requested_formats` 走而不是 video + audio 相加**——单文件格式下那两者是同一份 dict，相加会翻倍并误拦空间充足的下载（有用例钉住）。只做证伪：拿不到大小就跳过，不为 `filesize_approx` 的估算误差再加余量（低估只是退化成现状，不产生新失败模式）。判定排在格式提取完整性护栏**之后**，`test_fail_closed_boundaries` 的 11 条边界一字未动。新事件进了 `tests/test_events.py` 的 golden（下载类事件此前没有一个在里面），文档字段表与实际载荷现在双向校验——改错文档字段名两个守卫都会红，已实测。覆盖面只到 Cookie YouTube 比较路径，剩余层见「下一步待办」第 1 条。
+
+2026-10-24 **日语片假名词不再被展示换行从中间切开，`wrap.version` 升 2。** `_CJK_WRAP_TOKEN` 此前只让 Latin / 数字段整体不拆，片假名走 `\S` 单字一 token，`グラフィックス` 被切成 `グラフィッ|クス`；禁则表挡不住（小字假名与长音符在 `NO_LINE_START` 里，普通片假名之间照样放行）。新增 `_KATAKANA_RUN` 把片假名连续段与 Latin 段同口径整体算一个 token——**不是新启发式，是把既有规则补全到同一类对象**，`グラフィ|ックス` 与 `Open|AI` 坏在同一处。刻意排除 `゠` / `・` 与半角 `･` 三个词间分隔符（否则 `アイス・コーヒー` 切不开）；半角片假名纳入（`normalize_display_text` 不做半角转全角）；平假名与汉字不收（词法边界，要分词器，P7 ②）。**硬形态**：段放不下即 `None` 维持 review，与 Latin 单 token 同口径；退化可达但 20 条构造样本 0 命中、修好 5 条，仓库零份 ja 译文 artifact 所以那只是机制差异不是误伤率。`version` 1→2 的理由**不是**约束 4 被违反（`_reusable_rendered_layout` 复用的报告与 ASS 同源一致），而是不升则修复对在途 Job 不生效。升级影响：带 `layout` 块的报告重跑后 checksum 变，人工确认需重做。顺带补了 P7 ⑤ 那张表的交叉引用（该行在源文分段侧仍按 0/12 不做）与 `ARCHITECTURE.md` 漏改的「产出点三→四」。
 
 2026-10-24 **`xvt doctor` 有了 `warn` 档，顺带修掉「非 macOS 上整体永远 fail」（B2 剩余层①）。** 8 个检查项此前只有 `pass` / `fail` 两档、聚合是 `all(status == "pass")`，而 `h264_videotoolbox` 是 Apple 独有的——非 macOS 上 `hardware_encoder` 必然缺失、整体永远 `fail`、退出码永远 3，整份报告没有信号价值；而 `burn.py` 本来就回退软件编码，缺它是慢不是跑不了。现在三档聚合（**fail 优先于 warn**）、`hardware_encoder` 缺失记 `warn`、退出码只在 `fail` 时为 3。`missing_status` 只覆盖「ffmpeg 正常返回但没有这个 token」，ffmpeg 缺失与探测超时是**判不出来**，照旧 fail。`--output` 新增 `output_free_space`（低于 2 GiB 记 warn、**永不 fail**，`OSError` 时这一项整个不出现）：阈值是经验值，没有资格拦东西，真闸门是下载前那道按实际大小的预检；可写性与余量共用一份路径解析。其余 6 项与 `asr` 的 fail 语义一字未动。三个坏实现各自注入过（聚合反序、OSError 记 warn、hardware 退回 fail），对应用例都变红。本机实跑 `xvt doctor --output` 为 10 项全 PASS、`output_free_space: 245.6 GiB`（与 `df` 的 246Gi 一致）、退出码 0。
 
