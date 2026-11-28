@@ -262,6 +262,35 @@ def _reusable_rendered_layout(
     return ass_path
 
 
+def _atomic_render_settings(
+    job: Job,
+    *,
+    hardware_encoding: bool | None,
+    target_font: str | None,
+    source_font: str | None,
+) -> tuple[bool, str | None, str | None, str | None]:
+    """原子 preview / burn 共用的省略参数决议：显式参数优先，省略时沿用持久化目标。
+
+    只沿用媒体、字体、编码三项；输出不沿用（原子命令不得覆写工作流的最终交付物）。
+    `burn_media` 只会是已解析的本地绝对路径或 None：写入点只有 `workflow.py` 的
+    `persisted_config`（先 `expanduser().resolve()`）与 `relink-source-media`，
+    所以这里不为 URL 形态另设分支。
+    """
+    workflow_config = get_workflow_config(job)
+    if hardware_encoding is None:
+        hardware_encoding = (
+            workflow_config.hardware_encoding
+            if workflow_config is not None
+            else DEFAULT_HARDWARE_ENCODING
+        )
+    if target_font is None and workflow_config is not None:
+        target_font = workflow_config.target_font
+    if source_font is None and workflow_config is not None:
+        source_font = workflow_config.source_font
+    configured_media = workflow_config.burn_media if workflow_config is not None else None
+    return hardware_encoding, target_font, source_font, configured_media
+
+
 def preview_translated_job(
     job_file: str | Path,
     *,
@@ -289,19 +318,12 @@ def preview_translated_job(
         raise ValueError("preview requires media input")
     translated_path = _assert_translated_qa_gate(job, action="preview")
 
-    workflow_config = get_workflow_config(job)
-    if hardware_encoding is None:
-        hardware_encoding = (
-            workflow_config.hardware_encoding
-            if workflow_config is not None
-            else DEFAULT_HARDWARE_ENCODING
-        )
-    if target_font is None and workflow_config is not None:
-        target_font = workflow_config.target_font
-    if source_font is None and workflow_config is not None:
-        source_font = workflow_config.source_font
-
-    configured_media = workflow_config.burn_media if workflow_config is not None else None
+    hardware_encoding, target_font, source_font, configured_media = _atomic_render_settings(
+        job,
+        hardware_encoding=hardware_encoding,
+        target_font=target_font,
+        source_font=source_font,
+    )
     if media is not None:
         media_path = Path(media).expanduser()
     elif configured_media:
@@ -452,7 +474,7 @@ def burn_translated_job(
     *,
     media: str | Path | None = None,
     output: str | Path | None = None,
-    hardware_encoding: bool = True,
+    hardware_encoding: bool | None = None,
     cookies_from_browser: str | None = None,
     proxy: str | None = None,
     target_font: str | None = None,
@@ -465,10 +487,18 @@ def burn_translated_job(
         raise ValueError("burn-in requires media input")
     # QA 门必须先于远程媒体下载，避免为一个注定被拒的 Job 白下载整段视频。
     translated_cues_path = _assert_translated_qa_gate(job, action="burn-in")
+    hardware_encoding, target_font, source_font, configured_media = _atomic_render_settings(
+        job,
+        hardware_encoding=hardware_encoding,
+        target_font=target_font,
+        source_font=source_font,
+    )
     current_stage = StageName.RENDER
     try:
         if media:
             media_path = Path(media).expanduser()
+        elif configured_media:
+            media_path = Path(configured_media).expanduser()
         else:
             parsed = urlparse(job.input)
             if parsed.scheme in {"http", "https"} and parsed.hostname:

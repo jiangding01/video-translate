@@ -1351,6 +1351,152 @@ class BurnPreviewPipelineTest(unittest.TestCase):
         save_job(job)
         return job, artifacts
 
+    def _atomic_burn_capture(
+        self,
+        root: Path,
+        workflow: dict | None,
+        *,
+        input_path: Path,
+        **burn_kwargs,
+    ) -> tuple[dict, Path]:
+        """在 `workflow` 持久化目标的 Job 上跑原子 burn，只替换 ffprobe 与 FFmpeg。
+
+        返回 (burn_subtitles 收到的媒体与编码, 写出的 bilingual.ass 路径)。
+        """
+
+        job, artifacts = self._burn_ready_job(root, input_path)
+        if workflow is not None:
+            job.config["workflow"] = workflow
+        job_file = save_job(job)
+        info = MediaInfo(
+            str(input_path), 2000, 5, "mp4", 1920, 1080, 30.0, "h264", "aac", True, True
+        )
+        out_info = MediaInfo(
+            str(artifacts / "burned.mp4"),
+            2000,
+            10,
+            "mp4",
+            1920,
+            1080,
+            30.0,
+            "h264",
+            "aac",
+            True,
+            True,
+        )
+        seen: dict = {}
+
+        def burn(media_path, _subtitles, output, **kwargs):
+            seen["media"] = Path(media_path)
+            seen["hardware_encoding"] = kwargs["hardware_encoding"]
+            Path(output).write_bytes(b"burned")
+            return Path(output)
+
+        with (
+            patch("xvt.pipeline.burnin.probe_media", side_effect=[info, out_info]),
+            patch("xvt.pipeline.burnin.burn_subtitles", side_effect=burn),
+            patch(
+                "xvt.qa.measure_bilingual_line_widths",
+                return_value={(1, "target"): (40, 492), (1, "source"): (27, 492)},
+            ),
+        ):
+            burn_translated_job(job_file, **burn_kwargs)
+        return seen, artifacts / "bilingual.ass"
+
+    def test_atomic_burn_keeps_the_persisted_fonts_when_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            _seen, ass_path = self._atomic_burn_capture(
+                root,
+                {"target_language": "zh-CN", "target_font": "Persisted Target Font"},
+                input_path=media,
+            )
+            self.assertIn("Persisted Target Font", ass_path.read_text(encoding="utf-8"))
+
+    def test_atomic_burn_explicit_font_overrides_the_persisted_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            _seen, ass_path = self._atomic_burn_capture(
+                root,
+                {"target_language": "zh-CN", "target_font": "Persisted Target Font"},
+                input_path=media,
+                target_font="Explicit Target Font",
+            )
+            text = ass_path.read_text(encoding="utf-8")
+            self.assertIn("Explicit Target Font", text)
+            self.assertNotIn("Persisted Target Font", text)
+
+    def test_atomic_burn_uses_the_persisted_burn_media_after_a_move(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # job.input 指向的旧路径仍有一份陈旧副本：旧代码会静默烧它，失败落在断言上。
+            old = root / "stale.mp4"
+            old.write_bytes(b"stale")
+            moved = root / "moved.mp4"
+            moved.write_bytes(b"video")
+            seen, _ass = self._atomic_burn_capture(
+                root,
+                {"target_language": "zh-CN", "burn_media": str(moved)},
+                input_path=old,
+            )
+            self.assertEqual(seen["media"], moved.resolve())
+
+    def test_atomic_burn_explicit_media_overrides_the_persisted_burn_media(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            moved = root / "moved.mp4"
+            moved.write_bytes(b"video")
+            explicit = root / "explicit.mp4"
+            explicit.write_bytes(b"video")
+            stale = root / "stale.mp4"
+            stale.write_bytes(b"stale")
+            seen, _ass = self._atomic_burn_capture(
+                root,
+                {"target_language": "zh-CN", "burn_media": str(moved)},
+                input_path=stale,
+                media=explicit,
+            )
+            self.assertEqual(seen["media"], explicit.resolve())
+
+    def test_atomic_burn_keeps_the_persisted_software_encoding_when_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            seen, _ass = self._atomic_burn_capture(
+                root,
+                {"target_language": "zh-CN", "hardware_encoding": False},
+                input_path=media,
+            )
+            self.assertIs(seen["hardware_encoding"], False)
+
+    def test_atomic_burn_explicit_encoding_overrides_the_persisted_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            seen, _ass = self._atomic_burn_capture(
+                root,
+                {"target_language": "zh-CN", "hardware_encoding": True},
+                input_path=media,
+                hardware_encoding=False,
+            )
+            self.assertIs(seen["hardware_encoding"], False)
+
+    def test_atomic_job_without_workflow_keeps_the_builtin_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            seen, ass_path = self._atomic_burn_capture(root, None, input_path=media)
+            self.assertEqual(seen["media"], media.resolve())
+            self.assertIs(seen["hardware_encoding"], True)
+            self.assertNotIn("Persisted Target Font", ass_path.read_text(encoding="utf-8"))
+
     def test_burn_rejects_output_overwriting_source_media(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

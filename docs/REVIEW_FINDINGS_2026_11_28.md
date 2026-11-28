@@ -42,7 +42,7 @@
 | 编号 | 级别 | 位置 | 问题 | 可信度 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | T1 | 高 | `workflow.py:1731-1751`；`transcription/` 下四处 `add_artifact(job, "source_cues", ...)` | `continue` / `resume` 重新生成源 cue 时，只替换登记，不失效旧译文（整个转写子包只有 `rebuild-source` 跑 `downstream_of(SOURCE_CUES)`）。重新生成的源 cue 与原来不同时（重跑 ASR、分段算法升级、平台字幕更新），旧时间轴的译文与成品仍被判有效，`continue` 报 `completed`。违反不可破坏约束 1、7 与「完成必须是真完成」。方案见 [源 cue 重新生成失效方案](SOURCE_CUES_REGEN_INVALIDATION_PLAN.md) | ○（ASR 打桩，其余真实路径） | 已修（T1 批） |
-| T2 | 低 | `pipeline/burnin.py:449-488` 对比 `:297-310` | 原子 `xvt burn` 不带字体参数时不回退持久化的字体与 `burn_media`，`preview` 会回退。`run --burn --target-font X` 之后再跑一次 `xvt burn JOB`，`bilingual.ass` 被改回默认字体；proof 失配使 `continue` 自愈，代价是白烧一次 | ○ | 待决策（不对称是否有意） |
+| T2 | 低 | `pipeline/burnin.py:449-488` 对比 `:297-310` | 原子 `xvt burn` 不带字体参数时不回退持久化的字体与 `burn_media`，`preview` 会回退。`run --burn --target-font X` 之后再跑一次 `xvt burn JOB`，`bilingual.ass` 被改回默认字体；proof 失配使 `continue` 自愈，代价是白烧一次 | ○ | 部分已修（T2 批）：字体 / 媒体 / 编码已沿用；原子 burn 后 continue 仍重烧一次，属范围外 |
 | T3 | 低 | `tests/test_workflow.py:1703`、`:1014` | 两条断言 `completed` 的测试用 no-op 或假路径桩：前者 `resume_remote_transcription` 是不碰 Job 的 MagicMock；后者把被测谓词 `valid_artifact_path` 本身替掉。违反 AGENTS 完成标准 | ✅ | 已修（第 5 批） |
 | T4 | 低 | `workflow.py:975-977` | `_burn_satisfied` 中「v2 proof 字段残缺 → 判未完成」的防御分支零覆盖（变异 M3 存活）；写入方从不写出残缺 proof，当前不可达 | ○ + ✅ | 已修（第 5 批） |
 | T5 | 低 | `test_pipeline_resegment.py`、`test_pipeline_revision.py` | 重分段之后没有任何测试跑 `continue` / `status`；源文修订之后只有一处。读码看失效逻辑正确，但跨命令场景没有测试证明 | ✅ | 已修（第 5 批） |

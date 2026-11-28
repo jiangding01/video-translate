@@ -113,7 +113,7 @@ xvt batch-continue BATCH.json
 | `--burn-media PATH` | 为本地纯音频 Job 显式提供烧录所需的视频。 |
 | `--burn-output PATH` | 指定 `run` 的最终烧录文件；必须是安全的绝对输出路径。 |
 | `--media PATH` | 为 `preview` 或原子 `burn` 指定视频媒体。 |
-| `--software` | 显式强制使用软件编码。`run` / `burn` 不传时优先硬件编码并在明确不支持时回退；`preview` 不传时优先复用 Job 保存的烧录设置。 |
+| `--software` | 显式强制使用软件编码。不传时优先硬件编码，仅在编码器明确失败时回退软件编码；`preview` 与原子 `burn` 不传时沿用 Job 保存的编码设置。 |
 | `--target-font NAME` | 目标语言字幕字体。 |
 | `--source-font NAME` | 源语言字幕字体。 |
 
@@ -562,7 +562,7 @@ xvt preview JOB_FILE [--cue ID | --start SECONDS] [--duration SECONDS]
 
 - 位置参数：`job_file`。
 - 范围：`--cue` 与 `--start`（预览起点，单位为秒）互斥；`--duration` 默认 `15` 秒。
-- 媒体与输出：`--media`、`--output`、`--software`、`--target-font`、`--source-font`。
+- 媒体与输出：`--media`、`--output`、`--software`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标，显式参数覆盖它。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过与 `burn` 相同的 QA 门；`needs_review` 须已在端到端 Job 上确认。缺产物或 QA 未放行时以退出码 4（`workflow`）失败。
 
@@ -578,7 +578,7 @@ xvt burn JOB_FILE [--media PATH] [--output PATH] [--software]
 ```
 
 - 位置参数：`job_file`。
-- 媒体与输出：`--media`、`--output`、`--software`、`--target-font`、`--source-font`。
+- 媒体与输出：`--media`、`--output`、`--software`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标（与 `preview` 同口径），显式参数覆盖它；**输出不沿用**，省略 `--output` 时照旧写 `artifacts/burned.mp4`。原子 `burn` 仍不签发 v2 proof。
 - 远程访问：`--cookies-from-browser`、`--proxy`。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过 fail-closed 的译文 QA 门；`needs_review` 须已在端到端 Job 上经 `continue --acknowledge-subtitle-review` 确认。QA 门在远程媒体下载之前执行。

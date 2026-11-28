@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- **原子 `xvt burn` 省略参数时，沿用 Job 持久化的媒体、字体和编码，与 `preview` 同口径。** 此前 `run --burn --target-font X` 之后再跑 `xvt burn JOB`，字体会被悄悄改回默认；`relink-source-media` 之后不带 `--media` 的 `xvt burn JOB` 一定找不到源媒体；纯音频 Job 即使持久化了烧录媒体也必须再传 `--media`。现在省略的媒体、字体、编码都沿用持久化目标，显式参数仍覆盖；输出路径不沿用，省略 `--output` 仍写 `artifacts/burned.mp4`。`--help` 里 `preview` 与 `burn` 的四个参数补上了回退说明，`--software` 的共享文案改成对所有命令都成立的写法。**残留**：原子 `burn` 仍不签发 v2 proof，所以它之后再跑 `continue` 仍会重烧一次。
+
 - **`relink-burned-output` 在远程源媒体失效时不再谎报「指纹过期」。** 远程 Job 登记的 `source_video` 被删或内容改写、而烧录指纹本身仍然匹配时，此前报 `fingerprint is stale`，让人去查一个没有过期的东西；现在报「源媒体内容无法核验」并指向 `continue`（重新下载并重烧）。指纹真的过期时文案不变。此外，工作流宣告完成前多了一道内部一致性终检（源字幕必须有效），只在内部不一致时触发。
 
 - **源 cue 被重新生成出不同内容后，`continue` / `resume` 不再把旧时间轴的译文当成已完成。** 此前源 cue 文件丢失、转写腿重新生成之后，旧译文、渲染与烧录成品仍被判有效，`status` 报完成，成品却绑定着旧时间轴。现在新内容与旧登记不同时，会失效译文、渲染、烧录成品等完整下游并复位相关阶段：API 模式接着付费重译，Agent 模式停在 `awaiting_input`。做过源文修订、重分段或译文人工修订的 Job，这些修订会随旧源 cue 一起失效（有 `artifact_invalidated` 事件留痕）。只是把一份有效源 cue 读回再写不受影响。
