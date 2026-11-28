@@ -264,9 +264,8 @@ _ARG_HELP: dict[str, str] = {
     ),
     "--media": "Video media to use for `preview` or the atomic `burn`",
     "--software": (
-        "Force software encoding. Without it `run` and `burn` prefer hardware encoding and "
-        "fall back only on an explicit encoder failure, while `preview` reuses the encoding "
-        "settings stored on the job"
+        "Force software encoding (hardware encoding otherwise falls back to software only "
+        "on an explicit encoder failure)"
     ),
     "--target-font": "Font for the target-language subtitle line",
     "--source-font": "Font for the source-language subtitle line",
@@ -940,13 +939,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview_position.add_argument("--start", type=float, help=_ARG_HELP["--start"])
     preview_parser.add_argument("--duration", type=float, default=15, help=_ARG_HELP["--duration"])
-    preview_parser.add_argument("--media", help=_ARG_HELP["--media"])
+    preview_parser.add_argument("--media", help=_help_with_job_fallback("--media"))
     preview_parser.add_argument("--output", help=_ARG_HELP["--output"])
     preview_parser.add_argument(
-        "--software", action="store_true", default=None, help=_ARG_HELP["--software"]
+        "--software",
+        action="store_true",
+        default=None,
+        help=_help_with_job_fallback("--software"),
     )
-    preview_parser.add_argument("--target-font", help=_ARG_HELP["--target-font"])
-    preview_parser.add_argument("--source-font", help=_ARG_HELP["--source-font"])
+    preview_parser.add_argument("--target-font", help=_help_with_job_fallback("--target-font"))
+    preview_parser.add_argument("--source-font", help=_help_with_job_fallback("--source-font"))
     preview_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
     )
@@ -956,13 +958,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="[advanced] Atomic burn entry (prefer run/continue --burn for end-to-end jobs)",
     )
     burn_parser.add_argument("job_file", help=_ARG_HELP["job_file"])
-    burn_parser.add_argument("--media", help=_ARG_HELP["--media"])
+    burn_parser.add_argument("--media", help=_help_with_job_fallback("--media"))
     burn_parser.add_argument("--output", help=_ARG_HELP["--output"])
-    burn_parser.add_argument("--software", action="store_true", help=_ARG_HELP["--software"])
+    burn_parser.add_argument(
+        "--software",
+        action="store_true",
+        default=None,
+        help=_help_with_job_fallback("--software"),
+    )
     burn_parser.add_argument("--cookies-from-browser", help=_ARG_HELP["--cookies-from-browser"])
     burn_parser.add_argument("--proxy", help=_ARG_HELP["--proxy"])
-    burn_parser.add_argument("--target-font", help=_ARG_HELP["--target-font"])
-    burn_parser.add_argument("--source-font", help=_ARG_HELP["--source-font"])
+    burn_parser.add_argument("--target-font", help=_help_with_job_fallback("--target-font"))
+    burn_parser.add_argument("--source-font", help=_help_with_job_fallback("--source-font"))
     burn_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
     )
@@ -2936,7 +2943,7 @@ def _cmd_burn(arguments: argparse.Namespace) -> int:
         arguments.job_file,
         media=arguments.media,
         output=arguments.output,
-        hardware_encoding=not arguments.software,
+        hardware_encoding=(None if arguments.software is None else False),
         cookies_from_browser=arguments.cookies_from_browser,
         proxy=arguments.proxy,
         target_font=arguments.target_font,
