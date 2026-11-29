@@ -100,6 +100,31 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
 
+      # tests/test_format_selection_offline.py 用真实的 `yt-dlp --load-info-json` 验证 XVT
+      # 下发的 -f / -S（含「多音轨视频只下到 360p」的回归守卫），没有 yt-dlp 就只能跳过。
+      #
+      # 固定版本：测试断言的是 yt-dlp 的格式排序语义，版本漂移会让 CI 红得与 XVT 无关。
+      # 升级节奏同 uv——本机 `yt-dlp --version` 变了就一起升。
+      #
+      # 用 `uv tool install`，不进 pyproject.toml / uv.lock：yt-dlp 是 XVT 运行时调用的外部
+      # CLI（download.py 只经 process.run_command 以命令行调用它），不是 Python 依赖；装成
+      # 项目依赖会把运行时依赖面扩大到所有安装 XVT 的用户。
+      #
+      # 显式把 uv 的工具目录追加进 GITHUB_PATH：不依赖 runner 镜像碰巧把 ~/.local/bin 放进
+      # PATH；追加的目录排在 PATH 前面，所以它也优先于 macOS 镜像上 brew 装的别的 yt-dlp。
+      - name: Install yt-dlp (offline format-selection tests)
+        run: |
+          uv tool install "yt-dlp==2026.11.23"
+          uv tool dir --bin >> "$GITHUB_PATH"
+
+      # 与 ass 滤镜断言同形、同理由：断言**真实能力**，不让测试静默跳过。装完立刻确认命令
+      # 找得到、跑得起来，报错位置比 pytest 里更早更清楚；版本号也会打进日志，可以核对实际
+      # 用到的是固定的那一版。下面 pytest 步骤另设 XVT_REQUIRE_YT_DLP=1 作第二道闸。
+      - name: Verify yt-dlp is on PATH
+        run: |
+          command -v yt-dlp
+          yt-dlp --version
+
       - name: Sync dependencies
         run: uv sync --extra dev
 
@@ -121,7 +146,10 @@ jobs:
         run: uv run --no-sync ruff format --check src tests
 
       # -rs 让 skip 原因出现在日志摘要里：否则「集成测试被静默跳过」在 CI 上不可见。
+      # XVT_REQUIRE_YT_DLP=1：离线格式选择测试在找不到 yt-dlp 时失败而不是跳过。
       - name: Test (pytest)
+        env:
+          XVT_REQUIRE_YT_DLP: "1"
         run: uv run --no-sync pytest -q -rs
 
       - name: CLI smoke test

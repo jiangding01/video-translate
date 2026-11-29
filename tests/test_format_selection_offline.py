@@ -12,12 +12,14 @@
 
 不联网：``--load-info-json`` 加 ``--skip-download`` 只做格式选择。本机没有 yt-dlp 时跳过。
 
-**CI 没有安装 yt-dlp，这组测试在 CI 上会跳过**（``pytest -rs`` 可见原因），CI 全绿不代表
-验过这里。B1（多音轨视频只下到 360p）的真实选择语义只有这里能验，**本地必跑**：改动
-``download.py`` 的选择器或排序参数之后，先确认本机 ``yt-dlp`` 在 PATH 上，再跑本文件。
+**CI 安装了固定版本的 yt-dlp，并通过 ``XVT_REQUIRE_YT_DLP=1`` 强制运行；本地没有 yt-dlp
+时跳过**（``pytest -rs`` 可见原因）。B1（多音轨视频只下到 360p）的真实选择语义只有这里
+能验：改动 ``download.py`` 的选择器或排序参数之后，先确认本机 ``yt-dlp`` 在 PATH 上，再跑
+本文件。
 """
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -199,6 +201,10 @@ def _production_format_args(url, **download_kwargs):
 class OfflineFormatSelectionTest(unittest.TestCase):
     def setUp(self):
         if shutil.which("yt-dlp") is None:
+            if os.environ.get("XVT_REQUIRE_YT_DLP") == "1":
+                self.fail(
+                    "找不到 yt-dlp：XVT_REQUIRE_YT_DLP=1 要求离线格式选择测试必须运行，不得静默跳过"
+                )
             self.skipTest("本机没有 yt-dlp：离线格式选择测试需要真实的 yt-dlp 跑 --load-info-json")
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
