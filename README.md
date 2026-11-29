@@ -556,13 +556,13 @@ xvt apply-cue-retranslation JOB_FILE RESPONSE_FILE --cue ID [--cue ID ...]
 
 ```text
 xvt preview JOB_FILE [--cue ID | --start SECONDS] [--duration SECONDS]
-  [--media PATH] [--output PATH] [--software]
+  [--media PATH] [--output PATH] [--software] [--max-resolution N]
   [--target-font NAME] [--source-font NAME] [--events-jsonl]
 ```
 
 - 位置参数：`job_file`。
 - 范围：`--cue` 与 `--start`（预览起点，单位为秒）互斥；`--duration` 默认 `15` 秒。
-- 媒体与输出：`--media`、`--output`、`--software`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标，显式参数覆盖它。
+- 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标，显式参数覆盖它。`--max-resolution N` 的含义同 `burn`（预览片段的短边不超过 N 像素）。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过与 `burn` 相同的 QA 门；`needs_review` 须已在端到端 Job 上确认。缺产物或 QA 未放行时以退出码 4（`workflow`）失败。
 
@@ -572,13 +572,15 @@ xvt preview JOB_FILE [--cue ID | --start SECONDS] [--duration SECONDS]
 <summary><code>xvt burn</code>：原子烧录入口</summary>
 
 ```text
-xvt burn JOB_FILE [--media PATH] [--output PATH] [--software]
+xvt burn JOB_FILE [--media PATH] [--output PATH] [--software] [--max-resolution N]
   [--cookies-from-browser BROWSER] [--proxy URL]
   [--target-font NAME] [--source-font NAME] [--events-jsonl]
 ```
 
 - 位置参数：`job_file`。
-- 媒体与输出：`--media`、`--output`、`--software`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标（与 `preview` 同口径），显式参数覆盖它；**输出不沿用**，省略 `--output` 时照旧写 `artifacts/burned.mp4`。原子 `burn` 仍不签发 v2 proof。
+- 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标（与 `preview` 同口径），显式参数覆盖它；**输出不沿用**，省略 `--output` 时照旧写 `artifacts/burned.mp4`。原子 `burn` 仍不签发 v2 proof。
+- `--max-resolution N`：成品**短边**不超过 N 像素。N 必须是 144–4320 的偶数，否则以退出码 2 拒绝；只缩小不放大，等比缩放；**只限制成品，下载仍按原画**。布局 QA、ASS 字号、码率与媒体 QA 都按成品画幅计算（需要缩放时媒体 QA 的文案是 `output dimensions differ from expected output dimensions`）。已有 Job 想要小成品：`xvt burn JOB --max-resolution 1080 --output /path/out.mp4`。
+- `--max-resolution` 的限制（PR-a）：① 原子 burn 在缩放后的画幅上重测布局，遇到 review 级问题时拒绝，**没有确认入口**；已确认过 `needs_review` 的 Job 只要发生缩放就一定被拒，因为确认记录绑定了画幅，出口要等后续的 `set-max-resolution` 加 `continue --acknowledge-subtitle-review`。② 在端到端 Job 上走这条路得到的是一份**导出副本**：`burned_video` 会改指到这次的输出，Job 回到 `retryable`，`continue` 会按原目标重烧原画。③ **省略 `--output` 时会覆写工作流的全尺寸成品 `artifacts/burned.mp4`**，所以建议配合 `--output` 使用。`run` / `batch` / `continue` 暂无此参数。
 - 远程访问：`--cookies-from-browser`、`--proxy`。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过 fail-closed 的译文 QA 门；`needs_review` 须已在端到端 Job 上经 `continue --acknowledge-subtitle-review` 确认。QA 门在远程媒体下载之前执行。

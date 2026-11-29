@@ -65,9 +65,15 @@ def build_burn_command(
     progress: bool = False,
     start_ms: int | None = None,
     clip_duration_ms: int | None = None,
+    output_dimensions: tuple[int, int] | None = None,
 ) -> list[str]:
     video_codec = "h264_videotoolbox" if hardware_encoding else "libx264"
     subtitle_filter = f"ass=filename={escape_filter_path(subtitle_path)}"
+    if output_dimensions is not None:
+        # scale 必须在 ass 之前：字幕按成品画幅排版与测量，画在缩放后的画面上；
+        # 显式写出 W:H，避免依赖 ffmpeg 的 -2 自动取偶推算。
+        width, height = output_dimensions
+        subtitle_filter = f"scale={width}:{height},{subtitle_filter}"
     command = ["ffmpeg", "-y"]
     if start_ms is not None:
         command.extend(["-ss", f"{start_ms / 1000:.3f}"])
@@ -148,6 +154,7 @@ def burn_subtitles(
     duration_ms: int | None = None,
     start_ms: int | None = None,
     clip_duration_ms: int | None = None,
+    output_dimensions: tuple[int, int] | None = None,
     progress_event_type: EventType = EventType.BURN_PROGRESS,
     event_sink: EventSink | None = None,
     runner: CommandRunner = run_command,
@@ -229,6 +236,7 @@ def burn_subtitles(
                 progress=event_sink is not None,
                 start_ms=start_ms,
                 clip_duration_ms=clip_duration_ms,
+                output_dimensions=output_dimensions,
             ),
             **progress_kwargs(),
         )
@@ -245,6 +253,7 @@ def burn_subtitles(
                 progress=event_sink is not None,
                 start_ms=start_ms,
                 clip_duration_ms=clip_duration_ms,
+                output_dimensions=output_dimensions,
             ),
             **progress_kwargs(),
         )

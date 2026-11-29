@@ -19,6 +19,7 @@ from xvt.render import (
     AssStyleOptions,
     _styled_subtitles,
     default_target_size,
+    effective_dimensions,
     font_for_language,
     measure_bilingual_line_widths,
     resolved_style_binding,
@@ -341,6 +342,41 @@ class BilingualAssTextSharesTheRenderLegTest(unittest.TestCase):
         self.assertIn(r"比较长，\N第二部分", on_disk)
         self.assertIn("Target Font", on_disk)
         self.assertEqual(on_disk, regenerated)
+
+
+class EffectiveDimensionsTest(unittest.TestCase):
+    def test_none_and_short_side_within_limit_return_source_unchanged(self) -> None:
+        self.assertEqual(effective_dimensions(3840, 2160, None), (3840, 2160))
+        self.assertEqual(effective_dimensions(1920, 1080, 1080), (1920, 1080))
+        self.assertEqual(effective_dimensions(1280, 720, 1080), (1280, 720))
+        # 竖屏按短边：1080x1920 的短边是 1080，不是 1920。
+        self.assertEqual(effective_dimensions(1080, 1920, 1080), (1080, 1920))
+        # 只缩小不放大。
+        self.assertEqual(effective_dimensions(640, 360, 2160), (640, 360))
+
+    def test_landscape_scales_short_side_to_the_limit(self) -> None:
+        self.assertEqual(effective_dimensions(3840, 2160, 1080), (1920, 1080))
+        self.assertEqual(effective_dimensions(3840, 2160, 720), (1280, 720))
+
+    def test_portrait_scales_by_short_side_not_height(self) -> None:
+        self.assertEqual(effective_dimensions(2160, 3840, 1080), (1080, 1920))
+        self.assertEqual(effective_dimensions(1080, 1920, 720), (720, 1280))
+
+    def test_long_side_rounds_to_the_nearest_even_number(self) -> None:
+        # 1366x768 -> 短边 720，长边 1280.625 -> 最近偶数 1280。
+        self.assertEqual(effective_dimensions(1366, 768, 720), (1280, 720))
+        # 1000x720 在 N=480 时长边 666.67 -> 最近偶数 666（而不是向上取到 668）。
+        self.assertEqual(effective_dimensions(1000, 720, 480), (666, 480))
+        # 向上取整的方向：1001x720 -> 667.33 最近偶数 668。
+        self.assertEqual(effective_dimensions(1001, 720, 480), (668, 480))
+
+    def test_short_side_is_exactly_the_limit_and_result_is_even(self) -> None:
+        for width, height in ((1920, 1080), (1366, 768), (1001, 721), (721, 1001), (1080, 1080)):
+            with self.subTest(width=width, height=height):
+                scaled = effective_dimensions(width, height, 480)
+                self.assertEqual(min(scaled), 480)
+                self.assertEqual(scaled[0] % 2, 0)
+                self.assertEqual(scaled[1] % 2, 0)
 
 
 if __name__ == "__main__":
