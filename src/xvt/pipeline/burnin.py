@@ -511,6 +511,14 @@ def burn_translated_job(
         raise ValueError("burn-in requires media input")
     # QA 门必须先于远程媒体下载，避免为一个注定被拒的 Job 白下载整段视频。
     translated_cues_path = _assert_translated_qa_gate(job, action="burn-in")
+    # 补下载只认**持久化**的上限，不认本次原子命令的显式值（审查 S2）：补下载得到的文件会被
+    # 登记成 Job 持久的 `source_video`，`xvt burn JOB --max-resolution 720` 只是一次性覆盖；
+    # 用显式值的话，之后 `continue` 按持久目标（例如不设上限）烧录时手里只剩 720p 的源，
+    # 画质被悄悄降低。本次原子烧录照旧按显式值缩放；没有 workflow 的原子 Job 按原画补下载。
+    persisted_workflow = get_workflow_config(job)
+    persisted_max_resolution = (
+        persisted_workflow.max_resolution if persisted_workflow is not None else None
+    )
     hardware_encoding, target_font, source_font, configured_media, max_resolution = (
         _atomic_render_settings(
             job,
@@ -537,6 +545,7 @@ def burn_translated_job(
                         cookies_from_browser=cookies_from_browser,
                         proxy=proxy,
                         event_sink=event_sink,
+                        max_resolution=persisted_max_resolution,
                     )
                     add_artifact(job, "source_video", media_path, event_sink)
                     record_media_download_selection(job, media_path, event_sink)

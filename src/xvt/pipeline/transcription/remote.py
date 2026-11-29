@@ -21,6 +21,7 @@ from xvt.download import (
     download_remote_media,
     download_remote_subtitles,
     inspect_remote,
+    is_youtube_url,
     select_subtitle_language,
 )
 from xvt.errors import DependencyError
@@ -329,8 +330,7 @@ def _acquire_remote_job(
         and not job.config.get("subtitles")
         and valid_artifact_path(job, "input_subtitles") is None
         and valid_artifact_path(job, "downloaded_subtitles") is None
-        and urlparse(url).hostname
-        in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+        and is_youtube_url(url)
         and select_subtitle_language(
             str(job.config.get("subtitle_language") or ""), remote_info.subtitle_languages
         )
@@ -507,6 +507,7 @@ def _acquire_remote_job(
                 cookies_from_browser=cookies_from_browser,
                 proxy=proxy,
                 event_sink=event_sink,
+                max_resolution=workflow.max_resolution if workflow is not None else None,
             )
             add_artifact(job, "downloaded_media", source, event_sink)
             record_media_download_selection(job, source, event_sink)

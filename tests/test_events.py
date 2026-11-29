@@ -634,6 +634,8 @@ class EventPayloadContractTest(unittest.TestCase):
             "-f 'bestvideo[height<=1080]+bestaudio'",
             "--convert-subs srt",
             "-f bestaudio/best --format-sort-force -S lang,res",
+            "-f bv+ba/b --format-sort-force -S lang,res:1080",
+            "-S lang,res:1080",
             "--cookies-from-browser chrome",
             # 普通散文与日志
             "cue_count=52",

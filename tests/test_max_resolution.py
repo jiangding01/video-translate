@@ -25,11 +25,13 @@ from unittest.mock import patch
 import pysubs2
 
 from xvt.cli import main
+from xvt.download import download_remote_media, inspect_remote
 from xvt.errors import UserInputError
 from xvt.job_store import create_job, load_job, save_job
 from xvt.media import MediaInfo
 from xvt.models import Artifact, Cue, StageName, StageStatus
 from xvt.pipeline.common import load_cues, write_json
+from xvt.process import CommandResult
 from xvt.qa import check_subtitles
 from xvt.recovery import build_recovery_plan, file_checksum, valid_artifact_path
 from xvt.render import AssStyleOptions, default_target_size
@@ -598,6 +600,247 @@ class PersistedMaxResolutionTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("--max-resolution requires --burn", errors.getvalue())
             self.assertFalse((root / "fresh").exists())
+
+
+_REMOTE_URL = "https://www.youtube.com/watch?v=abcdefghijk"
+# 远程源的格式阶梯（短边从高到低）：`-S lang,res:N` 取不超过 N 的最高档，没有就取最小的。
+_REMOTE_LADDER = ((3840, 2160), (1920, 1080), (1280, 720))
+
+
+def _remote_dimensions(sort: str, *, honor_cap: bool) -> tuple[int, int]:
+    """假 yt-dlp 按 `-S` 选格式；`honor_cap=False` 模拟本期之前下载的原画源。"""
+
+    if not honor_cap or ":" not in sort:
+        return _REMOTE_LADDER[0]
+    cap = int(sort.rsplit(":", 1)[1])
+    within = [size for size in _REMOTE_LADDER if min(size) <= cap]
+    return within[0] if within else _REMOTE_LADDER[-1]
+
+
+class _StubbedRemote:
+    """远程 Job 的共享桩：只替掉 yt-dlp 进程、ffprobe、FFmpeg 与 libass 测量。
+
+    yt-dlp 桩挂在 **runner** 上：`inspect_remote` 与 `download_remote_media` 都是真实实现，
+    命令行（`-f` / `-S`）照真实代码拼出，桩只负责按 `-S` 选画幅、把文件真的写到 `-o`
+    指定的位置。ffprobe 桩读文件内容里记的画幅，所以源视频与成品的画幅都来自真实落盘。
+    """
+
+    def __init__(self, *, honor_cap: bool = True) -> None:
+        self.honor_cap = honor_cap
+        self.downloads: list[list[str]] = []
+        self.burns: list[dict] = []
+
+    def yt_dlp(self, args, **_kwargs):
+        args = list(args)
+        if "--dump-single-json" in args:
+            if "-f" in args:  # 容量预检：不报大小，按「不知道」跳过预检
+                return CommandResult(tuple(args), 0, "{}", "")
+            info = {"id": "abcdefghijk", "title": "Example", "duration": 2, "webpage_url": args[-1]}
+            return CommandResult(tuple(args), 0, json.dumps(info), "")
+        self.downloads.append(args)
+        width, height = _remote_dimensions(args[args.index("-S") + 1], honor_cap=self.honor_cap)
+        template = args[args.index("-o") + 1]
+        path = Path(template.replace("%(ext)s", "mp4").replace("%%", "%"))
+        path.write_bytes(f"yt-dlp {width}x{height}".encode())
+        return CommandResult(tuple(args), 0, f"{path}\n", "")
+
+    @staticmethod
+    def _dimensions(path) -> tuple[int, int]:
+        size = Path(path).read_bytes().decode().rsplit(" ", 1)[1]
+        width, height = size.split("x")
+        return int(width), int(height)
+
+    def probe(self, path, *_args, **_kwargs) -> MediaInfo:
+        return _media_info(Path(path), *self._dimensions(path))
+
+    def burn(self, media, _subtitles, output, **kwargs) -> Path:
+        dimensions = kwargs.get("output_dimensions") or self._dimensions(media)
+        self.burns.append(
+            {"media": Path(media), "output_dimensions": kwargs.get("output_dimensions")}
+        )
+        Path(output).write_bytes(f"burned {dimensions[0]}x{dimensions[1]}".encode())
+        return Path(output)
+
+    @staticmethod
+    def measure(cues, *, video_width, video_height, options=None):
+        widths = {}
+        for cue in cues:
+            widths[(cue.id, "target")] = (40, 492)
+            widths[(cue.id, "source")] = (27, 492)
+        return widths
+
+    def __enter__(self) -> _StubbedRemote:
+        def download(*args, **kwargs):
+            return download_remote_media(*args, runner=self.yt_dlp, **kwargs)
+
+        self._stack = ExitStack()
+        for target in (
+            "xvt.pipeline.transcription.remote.download_remote_media",
+            "xvt.pipeline.burnin.download_remote_media",
+        ):
+            self._stack.enter_context(patch(target, side_effect=download))
+        self._stack.enter_context(
+            patch(
+                "xvt.pipeline.transcription.remote.inspect_remote",
+                side_effect=lambda url, **kwargs: inspect_remote(url, self.yt_dlp, **kwargs),
+            )
+        )
+        for target in (
+            "xvt.pipeline.transcription.local.probe_media",
+            "xvt.pipeline.transcription.remote.probe_media",
+            "xvt.pipeline.transcription.resume.probe_media",
+            "xvt.pipeline.common.probe_media",
+            "xvt.pipeline.burnin.probe_media",
+        ):
+            self._stack.enter_context(patch(target, side_effect=self.probe))
+        self._stack.enter_context(
+            patch("xvt.pipeline.burnin.burn_subtitles", side_effect=self.burn)
+        )
+        self._stack.enter_context(
+            patch("xvt.qa.measure_bilingual_line_widths", side_effect=self.measure)
+        )
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._stack.close()
+
+    def sort_of(self, index: int) -> str:
+        command = self.downloads[index]
+        return command[command.index("-S") + 1]
+
+
+def _run_remote(root: Path, *, max_resolution: int | None = None):
+    _media, source, translated = _inputs(root)
+    return run_workflow(
+        WorkflowOptions(
+            input=_REMOTE_URL,
+            output=root / "work",
+            subtitles=source,
+            translation_subtitles=translated,
+            target_language="zh-CN",
+            burn=True,
+            hardware_encoding=False,
+            max_resolution=max_resolution,
+        )
+    )
+
+
+class RemoteDownloadCapTest(unittest.TestCase):
+    """E12 第二期：下载同样遵守持久化的上限；已有 Job 按上限重新下载的两条出口。"""
+
+    def test_acquire_downloads_at_the_persisted_cap(self) -> None:
+        for cap, sort, size in ((None, "lang,res", (3840, 2160)), (1080, "lang,res:1080", None)):
+            with self.subTest(cap=cap), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with _StubbedRemote() as stub:
+                    result = _run_remote(root, max_resolution=cap)
+                    self.assertEqual(result.status, "completed")
+                    (command,) = stub.downloads
+                    self.assertEqual(command[command.index("-f") + 1], "bv+ba/b")
+                    self.assertEqual(stub.sort_of(0), sort)
+                    source = _artifact(result.job_file, "source_video")
+                    self.assertEqual(stub._dimensions(source), size or (1920, 1080))
+                    # 源短边不超过上限（无上限，或下载已按上限取到 1080p），烧录不缩放。
+                    self.assertIsNone(stub.burns[-1]["output_dimensions"])
+
+    def test_atomic_burn_redownloads_at_the_persisted_cap_not_the_explicit_one(self) -> None:
+        """补下载登记成 Job 持久的 `source_video`，只认持久化的上限（审查 S2）。"""
+
+        for cap, sort, source_size in (
+            (None, "lang,res", (3840, 2160)),
+            (1080, "lang,res:1080", (1920, 1080)),
+        ):
+            with self.subTest(cap=cap), tempfile.TemporaryDirectory() as directory:
+                from xvt.pipeline.burnin import burn_translated_job
+
+                root = Path(directory)
+                with _StubbedRemote() as stub:
+                    job_file = _run_remote(root, max_resolution=cap).job_file
+                    _artifact(job_file, "source_video").unlink()
+                    burn_translated_job(job_file, output=root / "atomic.mp4", max_resolution=720)
+                    self.assertEqual(len(stub.downloads), 2)
+                    self.assertEqual(stub.sort_of(1), sort)
+                    source = _artifact(job_file, "source_video")
+                    self.assertEqual(stub._dimensions(source), source_size)
+                    # 这次原子烧录照旧按显式的 720 缩放。
+                    self.assertEqual(stub.burns[-1]["output_dimensions"], (1280, 720))
+
+    def test_three_step_redownload_set_cap_delete_source_continue(self) -> None:
+        """出口一：`set-max-resolution` → 删掉 `input/` 里的源视频 → `continue`。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with _StubbedRemote() as stub:
+                job_file = _run_remote(root).job_file
+                source = _artifact(job_file, "source_video")
+                self.assertEqual(source, _artifact(job_file, "downloaded_media"))
+                self.assertEqual(source.parent.name, "input")
+                self.assertEqual(stub._dimensions(source), (3840, 2160))
+
+                code, _output = _cli("set-max-resolution", str(job_file), "1080")
+                self.assertEqual(code, 0)
+                self.assertIn("burn", build_recovery_plan(job_file).advance_steps)
+                source.unlink()
+
+                code, _output = _cli("continue", str(job_file))
+                self.assertEqual(code, 0)
+                self.assertEqual(len(stub.downloads), 2)
+                self.assertEqual(stub.sort_of(1), "lang,res:1080")
+                redownloaded = _artifact(job_file, "source_video")
+                self.assertEqual(stub._dimensions(redownloaded), (1920, 1080))
+                self.assertEqual(stub.burns[-1]["media"], redownloaded)
+                self.assertIsNone(stub.burns[-1]["output_dimensions"])
+                burned = _artifact(job_file, "burned_video")
+                self.assertEqual(burned.read_bytes(), b"burned 1920x1080")
+                self.assertEqual(build_recovery_plan(job_file).category, "complete")
+
+    def test_cap_already_persisted_with_an_original_source_deletes_source_and_output(self) -> None:
+        """出口二：上限已持久化、源是本期之前下的原画——同时删掉源视频与成品，再 `continue`。
+
+        这时 `set-max-resolution 1080` 是 no-op（前后成品画幅相同，指纹不变），只删源文件
+        也不改指纹；成品失效后 `_burn_satisfied` 为假，`source_video` 无效使 relink 不够格，
+        `continue` 重烧并按持久化的上限补下载。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with _StubbedRemote(honor_cap=False) as stub:
+                job_file = _run_remote(root, max_resolution=1080).job_file
+            source = _artifact(job_file, "source_video")
+            burned = _artifact(job_file, "burned_video")
+            self.assertEqual(stub._dimensions(source), (3840, 2160))
+            self.assertEqual(stub.burns[-1]["output_dimensions"], (1920, 1080))
+
+            with _StubbedRemote() as stub:
+                before = job_file.read_bytes()
+                code, output = _cli("set-max-resolution", str(job_file), "1080")
+                self.assertEqual(code, 0)
+                self.assertIn("未写入", output)
+                self.assertEqual(job_file.read_bytes(), before)
+
+                source.unlink()
+                burned.unlink()
+                plan = build_recovery_plan(job_file)
+                self.assertEqual(plan.category, "retryable")
+                self.assertIn("burn", plan.advance_steps)
+                self.assertNotIn("relink", plan.primary_command or "")
+                self.assertTrue((plan.primary_command or "").startswith("xvt continue"))
+
+                code, _output = _cli("continue", str(job_file))
+                self.assertEqual(code, 0)
+                (command,) = stub.downloads
+                self.assertEqual(stub.sort_of(0), "lang,res:1080")
+                self.assertEqual(command[command.index("-f") + 1], "bv+ba/b")
+                redownloaded = _artifact(job_file, "source_video")
+                self.assertEqual(stub._dimensions(redownloaded), (1920, 1080))
+                self.assertEqual(stub.burns[-1]["media"], redownloaded)
+                self.assertIsNone(stub.burns[-1]["output_dimensions"])
+                self.assertEqual(
+                    _artifact(job_file, "burned_video").read_bytes(), b"burned 1920x1080"
+                )
+                done = load_job(job_file)
+                self.assertEqual(plan_advance_steps(done, require_workflow_config(done)), ())
+                self.assertEqual(build_recovery_plan(job_file).category, "complete")
 
 
 if __name__ == "__main__":
