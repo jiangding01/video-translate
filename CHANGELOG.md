@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- **本地无声视频需要转写时，给出可读报错与出口，而不是一段 ffmpeg stderr。** 转写入口（规范化音频之前）发现源媒体没有音轨，就以退出码 2 失败并说明根因，不再调用 ffmpeg；拒绝之前会现场重新探测一次，所以你在同一路径换上带音轨的文件后 `resume` / `continue` 不会被旧的探测结果误拦。出口按是否提供过源字幕分两种：没提供，新建 Job 并加 `--subtitles`；已提供却要求用音频对齐或重建时间轴（`--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`），去掉这些选项、保留源字幕原时间轴。`status` 对这类本地 Job 归为不可恢复、不推荐命令。**已知残留**：远程 Job 下到无声媒体而下载闸门没拦时，`status` 仍给 `retryable` + `continue`；带源字幕的本地 Job 改用 `rebuild-source --strategy asr` 遇无声源时 `status` 仍推荐该命令；`status` 的原因文案不点出「没有音轨」。
+
 - **远程下载不再静默交出无声视频。** 某些站点的格式清单没有标注编码，yt-dlp 合并时丢弃了音轨：修复前「平台字幕或源字幕加 `--burn`」的 Job 会一路跑完、交出无声成品，需要转写的 Job 会失败但只给一段 ffmpeg stderr、看不出根因。现在无 Cookie / 非 YouTube 的直接下载完成后，如果 ffprobe 显示没有音轨而格式清单确有音频格式，就删掉文件并以退出码 3 失败，文案以 `[source-audio-missing]` 开头并指出根因；`status` 归为需手工处理且不推荐命令，`continue` 在重新下载之前就拒绝，`batch-continue` 跳过该条目。出口：手动下载带音轨的视频，用本地文件新建 `run`（已有字幕加 `--subtitles`）；升级 yt-dlp 之后仍需新建 Job。远程视频本身无声、预检失败无从判断时不拦。**已知残留**：原子 `burn` 补下载遇到后再跑仍会重下一遍；转写入口的可读报错、`--audio-multistreams` 自动修法待后续。
 
 - **YouTube 多音轨视频不再只下到 360p。** 此前选择器 `bv*+ba/b` 让带原音的渐进流（如 18）排到纯视频流之前，多音轨视频于是只拿到 360p。YouTube 现在用 `bv+ba/b`，`lang` 只用于挑音轨；其他站点保留 `bv*+ba/b`（它们可能有比纯视频流更清晰的合并流）。实测同一份格式表，新代码选 `137+140-0`，旧代码选 `18`。

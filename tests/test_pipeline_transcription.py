@@ -15,6 +15,7 @@ from xvt.align import AlignmentResult
 from xvt.artifacts import ArtifactKind, downstream_of
 from xvt.cli import main
 from xvt.download import RemoteMediaInfo
+from xvt.errors import ExitCode, UserInputError
 from xvt.events import Event
 from xvt.job_store import create_job, get_job_directory, get_job_file, load_job, save_job
 from xvt.media import MediaInfo
@@ -30,9 +31,10 @@ from xvt.pipeline import (
     run_remote_transcription,
     run_subtitle_transcription,
 )
-from xvt.pipeline.common import artifact_checksum_for
+from xvt.pipeline.common import artifact_checksum_for, media_info_from_remote_metadata
+from xvt.pipeline.transcription.local import _normalize_audio
 from xvt.pipeline.transcription.shared import register_source_cues
-from xvt.process import CommandResult
+from xvt.process import CommandError, CommandResult
 from xvt.recovery import (
     file_checksum,
     subtitle_qa_failure_guidance,
@@ -369,6 +371,378 @@ class TranscriptionPipelineTest(unittest.TestCase):
             self.assertEqual(data["stages"]["normalize_audio"]["status"], "failed")
             self.assertEqual(data["stages"]["import_subtitles"]["status"], "skipped")
             self.assertNotIn("running", {record["status"] for record in data["stages"].values()})
+
+    @staticmethod
+    def _probed_media_info(path: Path, *, has_audio: bool) -> MediaInfo:
+        """照 ``probe_media`` 的真实形态造探测结果：路径是 resolve 之后的字符串。
+
+        ``run_local_transcription`` 把 source resolve 过再交给 ``probe_media``，后者同样
+        resolve；macOS 的临时目录经 ``/var`` → ``/private/var`` 软链，不 resolve 的话
+        同源条件永远不成立，用例就测不到判定本身。
+        """
+
+        return MediaInfo(
+            str(path.resolve()),
+            5000,
+            5,
+            "mov,mp4,m4a,3gp,3g2,mj2",
+            1920,
+            1080,
+            30.0,
+            "h264",
+            "aac" if has_audio else None,
+            True,
+            has_audio,
+        )
+
+    def _silent_probe(self, path: Path):
+        """把复核探测桩成「这份 source 确实无声」：本不该探测的用例一旦探测就会误拦而变红。"""
+
+        return patch(
+            "xvt.pipeline.transcription.local.probe_media",
+            return_value=self._probed_media_info(path, has_audio=False),
+        )
+
+    def test_silent_local_media_is_rejected_before_ffmpeg_with_an_exit(self) -> None:
+        """E16：本地无声视频需要转写时，在规范化入口以 UserInputError 报出根因与出口。
+
+        此前 ffmpeg 会以 ``Output file does not contain any stream`` 失败，用户只看到 stderr
+        原文。判定必须发生在调用 ffmpeg **之前**，并沿既有失败路径记到 NORMALIZE_AUDIO。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "silent.mp4"
+            media.write_bytes(b"video")
+            events: list[Event] = []
+
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=False),
+                ),
+                # 桩成「ffmpeg 会成功」：判定一旦失效，运行会一路走完，assertRaises 以
+                # AssertionError 变红，而不是被缺失产物的 RuntimeError 抢先打断。
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+                patch(
+                    "xvt.pipeline.transcription.local.transcribe_audio",
+                    return_value=Transcript(
+                        language="en", engine="mlx", words=(Word("Hello.", 1000, 1800, 0.9),)
+                    ),
+                ) as transcribe,
+            ):
+                with self.assertRaises(UserInputError) as raised:
+                    run_local_transcription(media, root, language="en", event_sink=events.append)
+
+            run_command_mock.assert_not_called()
+            transcribe.assert_not_called()
+            message = str(raised.exception)
+            self.assertEqual(raised.exception.exit_code, ExitCode.USER_ERROR)
+            self.assertIn("没有音轨", message)
+            self.assertIn("新建 Job 并提供源字幕（--subtitles）", message)
+            self.assertNotIn("保留源字幕原时间轴", message)
+            data = json.loads(next((root / "jobs").glob("*/job.json")).read_text())
+            self.assertEqual(data["stages"]["normalize_audio"]["status"], "failed")
+            self.assertEqual(data["stages"]["normalize_audio"]["error"], message)
+            self.assertEqual(data["stages"]["transcribe"]["status"], "pending")
+            self.assertNotIn("normalized_audio", {item["kind"] for item in data["artifacts"]})
+            self.assertNotIn("running", {record["status"] for record in data["stages"].values()})
+            stage_failed = next(event for event in events if event.type == "stage_failed")
+            self.assertEqual(
+                stage_failed.data["error"], {"category": "invalid_input", "message": message}
+            )
+
+    def test_silent_local_media_run_exits_with_user_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "silent.mp4"
+            media.write_bytes(b"video")
+
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=False),
+                ),
+                patch("xvt.pipeline.transcription.local.run_command") as run_command_mock,
+                patch("sys.stderr", new_callable=StringIO) as stderr,
+            ):
+                return_code = main(["run", str(media), "--output", str(root / "output")])
+
+            self.assertEqual(return_code, ExitCode.USER_ERROR)
+            run_command_mock.assert_not_called()
+            self.assertIn("没有音轨", stderr.getvalue())
+
+    def test_silent_media_with_user_subtitles_points_away_from_alignment(self) -> None:
+        """用户已给 --subtitles、又要求 --align-subtitles 时，出口不能是「请提供 --subtitles」。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "silent.mp4"
+            media.write_bytes(b"video")
+            subtitles = root / "source.srt"
+            subtitles.write_text("1\n00:00:00,000 --> 00:00:01,500\nHello.\n", encoding="utf-8")
+
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=False),
+                ),
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+                patch(
+                    "xvt.pipeline.transcription.local.transcribe_audio",
+                    return_value=Transcript(
+                        language="en", engine="mlx", words=(Word("Hello.", 0, 1500, 0.9),)
+                    ),
+                ),
+            ):
+                with self.assertRaises(UserInputError) as raised:
+                    run_local_transcription(
+                        media, root, language="en", subtitles=subtitles, align_subtitles=True
+                    )
+
+            run_command_mock.assert_not_called()
+            message = str(raised.exception)
+            self.assertIn("没有音轨", message)
+            self.assertIn("--align-subtitles", message)
+            self.assertIn("保留源字幕原时间轴", message)
+            self.assertNotIn("新建 Job", message)
+            data = json.loads(next((root / "jobs").glob("*/job.json")).read_text())
+            self.assertEqual(data["stages"]["import_subtitles"]["status"], "succeeded")
+            self.assertEqual(data["stages"]["normalize_audio"]["status"], "failed")
+
+    def test_resume_rechecks_a_stale_silent_probe_before_rejecting(self) -> None:
+        """首跑因无声被拦，用户在同一路径换上带音轨的文件后 resume：不能据旧 media.json 误报。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=False),
+                ),
+                patch("xvt.pipeline.transcription.local.run_command") as first_ffmpeg,
+            ):
+                with self.assertRaises(UserInputError):
+                    run_local_transcription(media, root, language="en")
+            first_ffmpeg.assert_not_called()
+            job_file = next((root / "jobs").glob("*/job.json"))
+            media_json = json.loads((job_file.parent / "artifacts" / "media.json").read_text())
+            self.assertFalse(media_json["has_audio"])
+
+            media.write_bytes(b"video with audio")
+            transcript = Transcript(
+                language="en", engine="mlx", words=(Word("Hello.", 1000, 1800, 0.9),)
+            )
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=True),
+                ) as recheck,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+                patch("xvt.pipeline.transcription.local.transcribe_audio", return_value=transcript),
+            ):
+                job = resume_job(job_file)
+
+            recheck.assert_called_once()
+            self.assertEqual(Path(recheck.call_args.args[0]), media.resolve())
+            run_command_mock.assert_called_once()
+            self.assertEqual(job.stages[StageName.NORMALIZE_AUDIO].status, StageStatus.SUCCEEDED)
+            # 复核只读：不刷新 media.json。
+            self.assertEqual(
+                json.loads((job_file.parent / "artifacts" / "media.json").read_text()), media_json
+            )
+
+    def test_recheck_that_still_finds_no_audio_rejects(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "video.mp4"
+            media.write_bytes(b"video")
+            job = create_job(str(media), root, {"engine": "mlx"})
+            stale = self._probed_media_info(media, has_audio=False)
+
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media", return_value=stale
+                ) as recheck,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+            ):
+                with self.assertRaises(UserInputError):
+                    _normalize_audio(
+                        job, media.resolve(), root / "audio.wav", None, media_info=stale
+                    )
+
+            recheck.assert_called_once_with(media.resolve())
+            run_command_mock.assert_not_called()
+
+    def test_failed_recheck_falls_back_to_ffmpeg(self) -> None:
+        """复核本身失败说明不了「没有音轨」：不拦，回到加判定之前的行为。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "video.mp4"
+            media.write_bytes(b"video")
+            job = create_job(str(media), root, {"engine": "mlx"})
+            stale = self._probed_media_info(media, has_audio=False)
+
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    side_effect=CommandError(CommandResult(("ffprobe",), 1, "", "boom")),
+                ),
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+            ):
+                _normalize_audio(job, media.resolve(), root / "audio.wav", None, media_info=stale)
+
+            run_command_mock.assert_called_once()
+
+    def test_same_source_media_with_audio_is_still_normalized(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            transcript = Transcript(
+                language="en", engine="mlx", words=(Word("Hello.", 1000, 1800, 0.9),)
+            )
+
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=True),
+                ) as probe,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+                patch("xvt.pipeline.transcription.local.transcribe_audio", return_value=transcript),
+            ):
+                job = run_local_transcription(media, root, language="en")
+
+            # 正常路径不多探测：只有 INSPECT 那一次。
+            probe.assert_called_once()
+            run_command_mock.assert_called_once()
+            self.assertEqual(run_command_mock.call_args.args[0][0], "ffmpeg")
+            self.assertEqual(job.stages[StageName.NORMALIZE_AUDIO].status, StageStatus.SUCCEEDED)
+
+    def test_synthetic_remote_media_info_does_not_block_resume_normalization(self) -> None:
+        """S1 回归：合成的远程 media_info（``has_audio=False``）不是对本地源的探测结果。
+
+        不需要下载视频的远程 Job 由原子 ``burn`` 补下了 ``source_video`` 之后，``media.json``
+        仍是合成的那份；``resume`` 拿本地文件转写时若据它的 ``has_audio`` 拦截，就会对一个
+        其实有音轨的源误报「没有音轨」。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            url = "https://youtu.be/abc"
+            job = create_job(
+                url, root, {"engine": "mlx", "source_language": "en", "source_strategy": "asr"}
+            )
+            artifacts = root / "jobs" / job.id / "artifacts"
+            artifacts.mkdir()
+            media_path = artifacts / "media.json"
+            synthetic = media_info_from_remote_metadata(url, 5000)
+            self.assertFalse(synthetic.has_audio)
+            media_path.write_text(json.dumps(asdict(synthetic)), encoding="utf-8")
+            job.artifacts.append(Artifact("media_info", str(media_path), file_checksum(media_path)))
+            downloaded = root / "jobs" / job.id / "input" / "video.mp4"
+            downloaded.parent.mkdir(parents=True)
+            downloaded.write_bytes(b"video")
+            job.artifacts.append(
+                Artifact("source_video", str(downloaded), file_checksum(downloaded))
+            )
+            job_file = save_job(job)
+            transcript = Transcript(
+                language="en", engine="mlx", words=(Word("Hello.", 1000, 1800, 0.9),)
+            )
+
+            with (
+                self._silent_probe(downloaded) as probe,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+                patch("xvt.pipeline.transcription.local.transcribe_audio", return_value=transcript),
+            ):
+                resume_job(job_file)
+
+            probe.assert_not_called()
+            run_command_mock.assert_called_once()
+            self.assertIn(str(downloaded), run_command_mock.call_args.args[0])
+
+    def test_remote_format_name_is_never_treated_as_a_probe_even_on_the_same_path(self) -> None:
+        """同源条件的第二半：``format_name="remote"`` 只出自合成路径，路径凑巧相同也不拦。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "video.mp4"
+            media.write_bytes(b"video")
+            job = create_job(str(media), root, {"engine": "mlx"})
+            synthetic = MediaInfo(
+                str(media), 5000, 0, "remote", None, None, None, None, None, False, False
+            )
+
+            with (
+                self._silent_probe(media) as probe,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+            ):
+                _normalize_audio(job, media, root / "audio.wav", None, media_info=synthetic)
+
+            # 不同源（或没有探测结果）时不额外探测：桩成「复核也无声」，一旦探测了就会误拦。
+            probe.assert_not_called()
+            run_command_mock.assert_called_once()
+
+    def test_media_info_probed_from_another_path_does_not_block(self) -> None:
+        """同源条件的第一半：探测结果不是这份 source 的，就不能据它的 has_audio 判定。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "video.mp4"
+            media.write_bytes(b"video")
+            job = create_job(str(media), root, {"engine": "mlx"})
+            other = self._probed_media_info(root / "other.mp4", has_audio=False)
+
+            with (
+                self._silent_probe(media) as probe,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+            ):
+                _normalize_audio(job, media, root / "audio.wav", None, media_info=other)
+
+            # 不同源（或没有探测结果）时不额外探测：桩成「复核也无声」，一旦探测了就会误拦。
+            probe.assert_not_called()
+            run_command_mock.assert_called_once()
+
+    def test_normalize_audio_without_media_info_keeps_the_old_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "video.mp4"
+            media.write_bytes(b"video")
+            job = create_job(str(media), root, {"engine": "mlx"})
+
+            with (
+                self._silent_probe(media) as probe,
+                patch(
+                    "xvt.pipeline.transcription.local.run_command", side_effect=self._silent_ffmpeg
+                ) as run_command_mock,
+            ):
+                _normalize_audio(job, media, root / "audio.wav", None, media_info=None)
+
+            # 不同源（或没有探测结果）时不额外探测：桩成「复核也无声」，一旦探测了就会误拦。
+            probe.assert_not_called()
+            run_command_mock.assert_called_once()
 
     def test_engine_fallback_is_written_back_to_the_job_config(self) -> None:
         """`--engine faster` 实际落到 mlx 时，Job 的 config 不得继续声称 faster。"""
