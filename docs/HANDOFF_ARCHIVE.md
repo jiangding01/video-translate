@@ -8,7 +8,7 @@
 
 ## 日期目录
 
-- [2026-11-28](#2026-11-28)（2 条）
+- [2026-11-28](#2026-11-28)（5 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
 - [2026-10-31](#2026-10-31)（1 条）
@@ -22,6 +22,12 @@
 - [2026-10-04](#2026-10-04)（1 条）
 
 ## 2026-11-28
+
+2026-11-28 **第 5 批：N2、L1、L3、T3、T4、T5 一并修完。** N2：`relink-burned-output` 的指纹比对拆成三步放进只读作用域（源媒体只哈希一次）；远程 `source_video` 失效而指纹匹配时报「源媒体内容无法核验」、出口 `continue`，指纹真过期照旧报 `fingerprint is stale`，顺序有测试钉住。L1：只改 `_burn_fingerprint_satisfied` 的 docstring，写明 `relink-source-media` 之后内容 checksum 回退是稳态成本，不重签 proof（不为性能动约束 7 的授权凭据）。L3：新增 `_EARLY_COVERED_GATED_AWAIT_STEPS`，与早退重名的闸门内等待步骤按出现次数表态，守卫收集所有 `await_` 字符串常量（盲区：拆进 helper 的 return、模块常量引用）。T3a：`_advance_workflow` 发 `workflow_completed` 前还要求 `source_cues` 与 `source_srt` checksum 有效，否则 `InternalError`（退出码 4），只在内部不一致时触发；T3b：4 条假完成测试改走真实路径；T4 / T5 补测试。不改 schema，协议快照零 diff。两轮 `/check` 通过；已接受残留：`_relinkable_job` 夹具状态是手工拼的。见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)、[方案](docs/REVIEW_2026_11_28_BATCH5_PLAN.md)、[恢复契约](docs/RECOVERY.md#烧录-proof-与成品重新关联资格)。
+
+2026-11-28 **第二波测试质量审查与 T1 修复：源 cue 被重新生成出不同内容时，`continue` / `resume` 不再把旧时间轴的译文判为已完成。** 第二波只派了一个测试质量切面：12 个变异杀死 10 个（失败全是 AssertionError），存活的是 T4，另一个是等价变异；产出 T1–T5，L3 实测成立。T1 是高优：源 cue 文件丢失后转写腿重新生成，旧译文与烧录成品仍 checksum 有效，修复前被判已完成。现在所有重新生成的源 cue 经 `register_source_cues`（唯一入口）登记，新内容 checksum 与旧登记值不同就失效完整 `downstream_of(SOURCE_CUES)` 外加源文修订、重分段、译文人工修订三项记录，复位 `TRANSLATE` / `RENDER` / `BURN` / `MEDIA_QA`、清烧录指纹，只写一次盘，事件先 invalidated 后 created；读回再写（`regenerated=False`）不触发。**行为变化**：API 模式接着付费重译，Agent 模式停在 `awaiting_input`；做过人工修订的 Job，修订随旧源 cue 失效（「失效前先等人工确认」另立为 T7，已被修复前 bug 弄坏的在途 Job 为 T6）。不改 schema，协议快照零 diff。两轮 `/check` 通过。见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)、[方案](docs/SOURCE_CUES_REGEN_INVALIDATION_PLAN.md)、[恢复契约](docs/RECOVERY.md#转写腿重新生成出不同的源-cue-时失效完整下游与用户意图记录)。
+
+2026-11-28 **第 3 批清理了唯一实现与死代码（O1 / O2 / O3），审查修复方案三批全部落地。** `polish.py` 两处就地重造的策略回退改调唯一实现 `resolved_translation_policy`（`TranslationPolicy` 恒为真、调用点 `config` 恒非 None，与原写法严格等价）；`semantic.py` 删掉与 `translate.agent_translation_manifest_fingerprint` 逐字相同的第二份 manifest 指纹，在途 Agent manifest 指纹不变；删除三个零引用函数（`_media_data`、`_media_duration_ms`、`with_burn_fingerprint`）。纯重构，协议快照零 diff，不进 CHANGELOG。发现清单里仍为 `待决策` 的是 N1、N2、L1、L3、O4–O6，见 [增量审查发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)。
 
 2026-11-28 **第 2 批修了三处小问题（M1 / M2 / L2）。** M1：`status` 只在源媒体完好时才推荐 `relink-burned-output`——本地媒体 stat 文件在不在，远程 Job 要求 `source_video` checksum 有效（取 recovery 已算好的结果，零额外哈希）；不满足时远程 Job 落到 `retryable`，推荐 `continue` 重新下载并重烧，不再推荐必然失败的命令。M2：下载进度里 `downloaded_bytes` 为 JSON null 或缺键时记「未知」，`percent` 为 null，字面 0 保留；事件的 `downloaded_bytes` 字段未知时仍输出 0（既有协议，未动）。L2：`--export-glossary` 的覆盖保护现在也保护 `artifacts/translation-context.json`，首次运行指向它会以退出码 2 拒绝。**影响**：不改 artifact、schema、事件类型。`/check` 无阻断；同类普查提出的「烧录 `--output` 指向 `media-qa.json` 会被覆写」实测 FFmpeg 报 `Unable to choose an output format`，不可触发，不修。新增低优 N2（relink 把源媒体 checksum 失效报成「fingerprint is stale」，只影响文案，待决策）。**待做**：第 3 批（O1–O3）。见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)、[修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)、[恢复与回填契约](docs/RECOVERY.md#烧录-proof-与成品重新关联资格)。
 
