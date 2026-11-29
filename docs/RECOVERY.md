@@ -326,6 +326,15 @@
 
 `xvt set-max-resolution JOB N|none` 只写这一个字段（只适用于 `burn=True` 的 workflow Job，取不到源画幅时退出码 2 拒绝；成品画幅不变时不写入）。写入后 `continue` 按新画幅重测重烧；重测遇到 review 级问题时停下等待，此时 `status` 报 `manual_fix`（既有口径），用 `continue --acknowledge-subtitle-review` 确认。**回滚注意**：设过上限的 batch 文件，旧代码加载时会 `TypeError`，需手工删掉 `batch.json` 里的 `workflow.max_resolution` 键。
 
+### 已有 Job 按新上限重新下载
+
+`--max-resolution` 同时限制远程下载，但**已有 Job 的源不会自动重新下载**：源视频 checksum 有效，`continue` 没有理由重下。有两条出口：
+
+1. `set-max-resolution N` → 删掉 `input/` 下的源视频 → `continue`。顺序不能调换：先删文件，`set-max-resolution` 读不到源画幅就报错。
+2. 上限已经持久化、但源是原画时，第 1 条的第一步会 no-op：同时删掉源视频和烧录成品，再 `continue`。
+
+**为什么只删源视频文件不够**：远程 Job 的烧录指纹用的是 `source_video` 的**登记** checksum，不是磁盘上的文件。只删文件而指纹仍匹配，Job 不会被判需要重烧；必须让指纹因上限变化而失效，或把成品一并删掉。烧录补下载**只用持久化的上限**，不用原子命令的显式值，否则补下载的低清源会被登记成持久的 `source_video`。
+
 ## 源媒体搬家后的路径重指
 
 `xvt relink-source-media JOB NEW_MEDIA_PATH`（advanced）是把持久化的烧录源媒体路径指到新位置的唯一入口。

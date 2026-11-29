@@ -1,6 +1,8 @@
 # 项目交接说明
 
-更新时间：2026-11-29（HEAD `212f0f5`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+更新时间：2026-11-29（HEAD `130d4e2`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+
+2026-11-29 **E12 第二期：`--max-resolution` 同时限制下载，顺带修掉 YouTube 多音轨视频只下到 360p。** 探测、容量预检、直接下载三处的排序参数只由 `_format_sort_args` 生成（`-S lang,res[:N]`，按短边、不超过 N 优先、没有则选最小），预检原来不带 `-S`，现已对齐。选择器由 `_video_format_selector(url)` 给出：YouTube 用 `bv+ba/b`（`lang` 只用于挑音轨），其他站点保留 `bv*+ba/b`；YouTube 判定只走公有 `is_youtube_url`。Cookie 双路径比较改为比较 `_quality_rank`，不设上限时与原来等价。转写 ACQUIRE 传入持久化上限，烧录补下载只用持久化上限（否则低清源会被登记成持久 `source_video`）。**已有 Job 的源不自动重下**：`set-max-resolution N` → 删 `input/` 下源视频 → `continue`（顺序不能换）；上限已持久化而源是原画时，删源视频加烧录成品再 `continue`；两条都已实测。`source.download.json` 字段不变，`reason` 在两侧都超上限时含义变为「更符合画质目标」。**CI 注意**：`tests/test_format_selection_offline.py` 用本机真实 yt-dlp，CI 未装会跳过，本地必跑。新增待决策 E16（纯视频流 `acodec` 缺省且另有分离音频时只下到无声视频）。两轮 `/check` 通过，15 个变异全部被杀。见 [方案](docs/MAX_RESOLUTION_DOWNLOAD_PLAN.md)、[验收发现 E12 / E15 / E16](docs/REVIEW_FINDINGS_2026_11_01.md)。
 
 2026-11-29 **E12 PR-b：成品画幅上限可持久化，新命令 `xvt set-max-resolution JOB N|none`。** `run` / `batch` 新增 `--max-resolution N`（必须带 `--burn`），写入 `WorkflowConfig.max_resolution`，None 时 `job.json` 与 batch 文件都省略该键。烧录指纹只在上限非 None 时带 `max_resolution` 键，旧 Job 指纹逐字节不变（审查者用 main 与分支代码分别实算）；设置或改变上限会触发重烧。渲染腿、烧录腿与 H1 复用判定一律按成品有效画幅；`translation_source_media` 是源画幅的唯一取法，已 re-export 并由 `WorkflowReusesPipelineHelpersTest` 按对象身份钉住，PR-a 的互斥检查已删除。原子 `burn` / `preview` 省略时沿用持久化值，没有「单次清除」，只能 `set-max-resolution JOB none`。`set-max-resolution` 只写一个字段、只适用 `burn=True` 的 workflow Job，成品画幅不变不写入并如实提示，取不到源画幅退出码 2；写入后 `continue` 重测重烧，遇 review 停下（`status` 报 `manual_fix`），用 `continue --acknowledge-subtitle-review` 确认。**回滚注意**：设过上限的 batch 文件旧代码加载会 `TypeError`，需手工删 `workflow.max_resolution` 键。已知：码率按高度选、竖屏偏高（既有行为）；下载侧上限是第二期。`/check` 两轮通过；14 个变异杀 12、2 个等价；e2e 的 `qa-translated.json` 与成品都是 1280×720。见 [方案](docs/MAX_RESOLUTION_PLAN.md)、[恢复契约](docs/RECOVERY.md#成品画幅上限max-resolution与-set-max-resolution)。
 
@@ -18,9 +20,7 @@
 
 2026-11-28 **增量审查产出 12 条发现，第 1 批修了 H1：烧录腿复用 ASS 前先确认它就是当前配置会渲染出的那一份。** 原子 `xvt burn --target-font B` 会覆写并重新登记 `artifacts/bilingual.ass`，之后工作流烧录腿的 `_reusable_rendered_layout` 因「checksum 有效」把它当渲染腿产物复用，成品是字体 B 而布局 QA 与 v2 proof 记的是 A，违反不可破坏约束 4。现在复用判定多了第七项绑定：磁盘 ASS 文本必须与按当前 cue、画幅和样式选项调 `render.bilingual_ass_text` 重渲的结果逐字相同（它与 `save_bilingual_ass` 共用私有的 `_bilingual_ass_file`），否则照旧重测重渲；渲染代码升级而 `wrap` 版本没升时同样拒绝复用。**影响**：不改 artifact、报告、事件、schema，协议快照零 diff，在途 Job 的报告与人工确认都不失效。`/check` 两轮无阻断，9 条拒绝用例变异验证全部转红。**待做**：第 2 批（M1+M2+L2）与第 3 批（O1–O3）按方案推进，L1、L3、O4–O6 与 N1 保持待决策。清单见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)，方案与实施记录见 [修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)，契约见 [恢复与回填契约](docs/RECOVERY.md#烧录腿复用渲染腿的布局-qa-与-ass)。
 
-2026-11-02 **`--help` 不再对带硬默认的参数声称「省略时回退 Job 设置」。** 这句写在 `_ARG_HELP` 的共享文案里、一条配 5 个命令，28 个注册点有 18 个是假的——`run` / `batch` 的六个翻译参数最离谱，它们**创建**新 Job，连「已存设置」都不存在。现在它不进共享文案，由注册点按自己有没有 `default` 拼上，只有真会回退的十处带它。`--cue` 的「order matters」同理：`prepare-source-review` 两头都走 `sorted(cue_ids)`、顺序不影响结果，而 `retranslate-cues`（顺序定批次编号并进 fingerprint）与 `apply-cue-retranslation`（必须照原顺序才能重算出同一份 manifest）各有不同含义，三处分开写。**既有守卫差点把这事锁死**：`test_same_argument_has_the_same_help_everywhere` 强制同名参数文案逐字一致，那正是「回退句只能写进共享文案」的成因；现在它比**基础**文案，受控后缀是唯一允许的差异，不是逐处手写的口子。另补三道守卫（带回退句的不得有 `default`、真会回退的四处必须留着那句、三处 `--cue` 的顺序主张各自对账），三处坏实现各注入一次、对应用例都变红。这轮顺带把 HANDOFF 头部格式修回约定、补上 #157–#159 的条目，并校了 README 的规划章节与九处只有参数名没有说明的参数。
-
-> 2026-11-01 及以前的日期条目、以及曾经逐字抄在这里的说明书五节，都已搬进 [HANDOFF 历史档案](docs/HANDOFF_ARCHIVE.md)。档案按日期倒序保留原文，**只供 `rg` / `grep` 考古，不要整份读入上下文**；与 [README](README.md) / [架构说明](docs/ARCHITECTURE.md) 不一致时以那两份为准。
+> 2026-11-02 及以前的日期条目、以及曾经逐字抄在这里的说明书五节，都已搬进 [HANDOFF 历史档案](docs/HANDOFF_ARCHIVE.md)。档案按日期倒序保留原文，**只供 `rg` / `grep` 考古，不要整份读入上下文**；与 [README](README.md) / [架构说明](docs/ARCHITECTURE.md) 不一致时以那两份为准。
 >
 > **体量约定**：本文件 ≤ 200 行且 ≤ 32KB，单条日期条目 ≤ 2KB，超出就把最旧的条目滚进档案。实证过程、否决记录、复现数据写进 `docs/REVIEW_FINDINGS_*.md` 或对应专项方案，这里只留结论、影响和链接。由 `tests/test_handoff_budget.py` 强制。
 
@@ -34,7 +34,7 @@
 | Python | 3.11 及以上 |
 | 当前主线 | 先完成字幕质量与自适应源字幕闭环，再评估 App |
 | Job schema | v1（端到端目标为可选 `config.workflow` / `WorkflowConfig`） |
-| 自动化测试 | 1327 个测试、433 个子测试，全部通过（2026-11-29） |
+| 自动化测试 | 1347 个测试、506 个子测试，全部通过（2026-11-29） |
 | 静态检查 | Ruff lint 和 formatter 通过 |
 | 打包 | wheel 和 source distribution 已验证 |
 | CI | GitHub Actions（ubuntu + macos × Python 3.11/3.13 矩阵）跑 ruff、pytest、CLI 冒烟与 `uv build` |
@@ -93,7 +93,7 @@
 
 接手约定：按 AGENTS「迭代开发流程」八步走（`/think` 出方案存 `docs/` → 对抗审查 → 批准后开发 → `/check` 循环 → 更新文档 → 问过再提交 → 用户手动合并 → 拉取收尾）；每条一个 `feat/` 分支、串行开 PR；行为变化补测试且至少一条「不该红时不红」；改完同步 README / ARCHITECTURE / RECOVERY / CHANGELOG / 本文件，并全仓 `rg` 核旧口径残留。本文件受 `tests/test_handoff_budget.py` 守卫，新条目 ≤ 2KB、总量 ≤ 200 行 / 32KB。**头部「更新时间」那行一律写 `（HEAD <父提交>，main，工作树干净；写于 … 会话）`，即便改动要走 `feat/` 分支与 PR，也不要写「本条改动在 `feat/xxx` 上待合并」**：那是一个会变的未来状态，分支合并并删除后它当场过时，而没人会回头改——2026-10-23 至 24 这样连留了四条，每条都要事后补一次提交。父提交 hash 描述的是「这份文件所讲的代码基线」，是提交那一刻的事实，不会过时。
 
-1. **E12 第二期：下载侧按上限选格式**（**待评估**，[方案](docs/MAX_RESOLUTION_PLAN.md)「已知问题」，[验收发现 E12](docs/REVIEW_FINDINGS_2026_11_01.md)）。第一期（PR-a #167、PR-b）已落成品短边上限；下载仍按原画，付带宽与磁盘。要先定口径：只限下载会连源媒体一起降质，而 ROADMAP 记的「画质比较挑最高档」是有意设计。
+1. **CI 安装固定版本的 yt-dlp**（E12 第二期审查产出）。`tests/test_format_selection_offline.py` 在 CI 上因没有 yt-dlp 而跳过，B1（多音轨只下到 360p）的回归守卫目前只在本地生效。做法：CI 装固定版本的 yt-dlp，并像 `verify_layout_measurement.py` 那样加一步断言它没被跳过。**需要真实 CI 运行才能验证**，本地无法证实。E12 第二期本身（下载侧上限）已完成。
 2. **2026-11-28 审查：T2 已完成，剩下待用户决策与暂缓项**（[发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)；H1、M1、M2、L2、O1–O3、T1、N2、L1、L3、T3–T5 已修，T2 部分已修，「原子 burn 后 `continue` 仍重烧一次」属范围外残留）。待用户决策：N1（`burn=False` 的 Job 被原子 burn 改写交付 ASS 后与 QA 报告不自洽，现在只剩显式换字体一种触发）、T6（`status` 加 `source_cues_checksum` 交叉核对，发现已被弄坏的在途 Job）、T7（重新生成前先等人工确认修订）；暂缓：O4、O5（`cli.py` 拆分）；O6 已定为不做。
 3. **三行布局的行距**（观感，**落点已被实测推翻，重写如下；建议等 E2 的重测重渲在真实使用中跑过一轮**）。原落点「两种 Style 共用 `marginv=16`，只调样式参数」是在错误的机制理解上写的：双语不是两个事件，而是 `render.py` 里 `f"{target}\\N{{\\rSource}}{source}"` 的**单事件内换行**，`marginv` 只管整块距底边多远、`Source` 样式的 `marginv` 根本不参与定位。2026-11-01 用验收 Job 实渲四组证实：`marginv` 16→40 只让字幕整体上移、三行相对间距**一模一样**；缩小 `source_size` 反而让那道缝更窄（方向相反）。**真正能动它的只有在 `\N` 处插覆盖标签**（`\N{\fs<gap>}\h\N{\rSource}` 插一个小字号空行）。实渲标定：gap≈0.2×`target_size` 缝≈译文行距、0.3× 分组清晰、0.5× 过头像独立字幕；**用户 2026-11-01 表态不在意分组效果，取 0.2×**（4K 下 target_size=20 即 4），按比例算而非硬编码，但需再渲一组 1080p 确认小画幅成立。**连带代价**：要同步验证测量侧（`measure_bilingual_line_widths` 走另一处事件构造 `render.py:252`，插空行应不改行宽但须实测而非推断），且会让所有布局 QA 报告**再**失效一次——E2 刚失效过一次，建议等它的重测重渲在真实使用中跑过一轮再做。候选帧见会话临时目录（已失效，需要时按上述参数重渲）。
 4. **A2：翻译侧预算按阅读单位计并在 prompt 解释口径**（ROADMAP 近期已立项，**协议变更**）。`translate.py:458/540` 的 `max_target_characters` 改用 `textwidth.reading_units` 口径并去掉或重审 `character_limit=18` 封顶；`translation_provider.py` 翻译 prompt v5→v6、polish v3→v4 向模型说明「标点不计、CJK 下 Latin 半字」并加 BaoCut 的双向表述（`Length is part of correctness` + 预算不压过语义）；按 AGENTS 第 8 条重生成协议快照 golden；CHANGELOG 写明在途 API checkpoint 重置。**前置条件（2026-11-01 重写）**：原写「先拿到『模型因预算过紧砍掉术语』的真实样本」，但实测 21 个历史 Job **带术语表的是 0 个**——从没用过 `--glossary`，而没有术语表就不可能产生「砍掉术语」的样本。所以这条不是「等样本出现」，是**除非开始用 `--glossary` 跑真实任务，否则验证不了**。顺带排除一个伪信号：1636 条中译 cue 的「中译/源文字符比」中位数 0.31、<0.25 的 322 条，看着像过度压缩，但中英字符密度本就差约 3 倍，这个分布分不出「合理意译」与「被预算砍了」，**不可用作证据**。

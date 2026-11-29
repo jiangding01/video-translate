@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
+from xvt import download as download_module
 from xvt.artifacts import ArtifactKind, downstream_of
 from xvt.checksums import file_checksum
 from xvt.download import download_remote_media
@@ -95,6 +96,7 @@ class DownloadQualityTest(unittest.TestCase):
         race=False,
         free_bytes=None,
         collect_events=None,
+        max_resolution=None,
     ):
         configured = configured if configured is not None else selection(360)
         anonymous = anonymous if anonymous is not None else selection(1080)
@@ -171,6 +173,7 @@ class DownloadQualityTest(unittest.TestCase):
                         proxy="http://127.0.0.1:7890",
                         runner=runner,
                         event_sink=(collect_events.append if collect_events is not None else None),
+                        **({} if max_resolution is None else {"max_resolution": max_resolution}),
                     )
                 self.assertEqual(sum("--dump-single-json" in args for args in calls), 2)
                 report = json.loads(result.with_suffix(".download.json").read_text())
@@ -298,6 +301,67 @@ class DownloadQualityTest(unittest.TestCase):
     def test_unused_silent_anonymous_video_keeps_configured_original(self):
         _, report = self.execute(configured=selection(1080), anonymous=selection(360, audio=False))
         self.assertEqual(report["access"], "configured")
+
+    def test_capped_exact_cap_on_the_cookie_side_is_kept(self):
+        """有上限时「配置侧恰好 1080p、匿名侧只能回退到 2160p」保留配置侧（红先）。
+
+        旧逻辑按「短边越大越好」判匿名侧画质更高，切过去下载 4K，上限形同虚设。
+        """
+
+        calls, report = self.execute(
+            configured=selection(1080), anonymous=selection(2160), max_resolution=1080
+        )
+        self.assertEqual(report["access"], "configured")
+        self.assertEqual(report["height"], 1080)
+        self.assertEqual(report["reason"], "configured_best")
+        self.assertIn("--cookies-from-browser", calls[2])
+        # 两次探测与下载都带同一组上限排序参数。
+        for command in calls[:3]:
+            self.assertEqual(command[command.index("-S") + 1], "lang,res:1080")
+
+    def test_capped_both_sides_over_the_cap_prefer_the_smaller(self):
+        _, report = self.execute(
+            configured=selection(2160), anonymous=selection(1440), max_resolution=1080
+        )
+        self.assertEqual(report["access"], "anonymous")
+        self.assertEqual(report["height"], 1440)
+        # 字段值保持原取值以兼容，语义是「更符合画质目标」。
+        self.assertEqual(report["reason"], "anonymous_higher_resolution")
+
+        _, report = self.execute(
+            configured=selection(1440), anonymous=selection(2160), max_resolution=1080
+        )
+        self.assertEqual(report["access"], "configured")
+        self.assertEqual(report["height"], 1440)
+
+    def test_capped_within_cap_still_prefers_the_higher(self):
+        _, report = self.execute(
+            configured=selection(720), anonymous=selection(1080), max_resolution=1080
+        )
+        self.assertEqual(report["access"], "anonymous")
+        self.assertEqual(report["height"], 1080)
+        self.assertEqual(report["reason"], "anonymous_higher_resolution")
+
+    def test_capped_original_audio_still_outranks_resolution(self):
+        dubbed = selection(1080, language="bn")
+        dubbed["language_preference"] = -1
+        _, report = self.execute(
+            configured=dubbed, anonymous=selection(2160, language="en-US"), max_resolution=1080
+        )
+        self.assertEqual(report["access"], "anonymous")
+        self.assertEqual(report["height"], 2160)
+        self.assertEqual(report["reason"], "anonymous_original_audio")
+
+    def test_capped_dirty_cookie_does_not_switch_to_an_over_cap_anonymous(self):
+        """平局换路按排名比：匿名侧超出上限即排名更低，不算「画质相同」，照旧 fail closed。"""
+
+        with self.assertRaises(DependencyError):
+            self.execute(
+                configured=selection(1080),
+                anonymous=selection(2160),
+                warning="formats have been skipped as they are missing a URL",
+                max_resolution=1080,
+            )
 
     def test_fail_closed_boundaries(self):
         cases = [
@@ -431,3 +495,32 @@ class DownloadSpacePrecheckTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QualityRankTest(unittest.TestCase):
+    SIZES = [(640, 360), (1280, 720), (1920, 1080), (1080, 1920), (2560, 1440), (3840, 2160)]
+
+    def test_uncapped_rank_orders_exactly_by_short_edge(self):
+        # 不设上限时必须退化成按短边比较，现有比较结果逐一不变。
+        for a in self.SIZES:
+            for b in self.SIZES:
+                with self.subTest(a=a, b=b):
+                    rank_a, rank_b = (
+                        download_module._quality_rank(*a, None),
+                        download_module._quality_rank(*b, None),
+                    )
+                    self.assertEqual(rank_a > rank_b, min(a) > min(b))
+                    self.assertEqual(rank_a >= rank_b, min(a) >= min(b))
+
+    def test_capped_rank_matches_res_n(self):
+        cap = 1080
+        # 期望次序（最好在前）：不超过上限的由高到低，再是超出上限的由低到高。
+        expected = [1080, 720, 360, 1440, 2160]
+        ranks = [download_module._quality_rank(short * 16 // 9, short, cap) for short in expected]
+        self.assertEqual(ranks, sorted(ranks, reverse=True))
+        self.assertEqual(len(set(ranks)), len(ranks))
+        # 按短边算：竖屏 1080x1920 恰好在上限内，与横屏 1920x1080 同档。
+        self.assertEqual(
+            download_module._quality_rank(1080, 1920, cap),
+            download_module._quality_rank(1920, 1080, cap),
+        )

@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from xvt import download as download_module
 from xvt.download import (
     VIDEO_FORMAT_SELECTOR,
     download_remote_media,
@@ -203,7 +204,7 @@ class DownloadTest(unittest.TestCase):
         self.assertIn("bestaudio/best", calls[0])
         self.assertNotIn("--cookies-from-browser", calls[0])
 
-    def test_video_download_uses_format_fallback_chain(self) -> None:
+    def _direct_download_calls(self, url, **kwargs):
         calls = []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -214,17 +215,101 @@ class DownloadTest(unittest.TestCase):
                 downloaded.write_bytes(b"video")
                 return CommandResult(tuple(args), 0, f"{downloaded}\n", "")
 
-            download_remote_media("https://youtu.be/abc", root, runner=runner)
-
-        self.assertEqual(VIDEO_FORMAT_SELECTOR, "bv*+ba/b")
+            download_remote_media(url, root, runner=runner, **kwargs)
         # calls[0] 是容量预检的探测（也带 `-f`，用同一个 selector），下载是 calls[1]。
         probe, download = calls
         self.assertIn("--dump-single-json", probe)
-        self.assertEqual(probe[probe.index("-f") + 1], VIDEO_FORMAT_SELECTOR)
-        format_index = download.index("-f")
-        self.assertEqual(download[format_index + 1], VIDEO_FORMAT_SELECTOR)
-        self.assertIn("--merge-output-format", download)
-        self.assertIn("mp4", download)
+        self.assertNotIn("--dump-single-json", download)
+        return probe, download
+
+    def test_video_download_uses_format_fallback_chain(self) -> None:
+        self.assertEqual(VIDEO_FORMAT_SELECTOR, "bv*+ba/b")
+        self.assertEqual(download_module.YOUTUBE_VIDEO_FORMAT_SELECTOR, "bv+ba/b")
+        # YouTube 只选纯视频流（多音轨视频里带原音标记的渐进流 18 不得压过纯视频流）；
+        # 其他站点保留 `bv*`（合并流可能比纯视频流清晰）。
+        for url, expected in (
+            ("https://youtu.be/abc", download_module.YOUTUBE_VIDEO_FORMAT_SELECTOR),
+            ("https://example.com/video", VIDEO_FORMAT_SELECTOR),
+        ):
+            with self.subTest(url=url):
+                probe, download = self._direct_download_calls(url)
+                self.assertEqual(probe[probe.index("-f") + 1], expected)
+                self.assertEqual(download[download.index("-f") + 1], expected)
+                self.assertIn("--merge-output-format", download)
+                self.assertIn("mp4", download)
+
+    def test_format_selector_by_host(self) -> None:
+        for url in (
+            "https://youtu.be/abc",
+            "https://www.youtube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://youtube.com/shorts/abc",
+            "https://WWW.YOUTUBE.COM/watch?v=abc",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(
+                    download_module._video_format_selector(url),
+                    download_module.YOUTUBE_VIDEO_FORMAT_SELECTOR,
+                )
+        for url in (
+            "https://vimeo.com/123",
+            "https://example.com/watch?v=abc",
+            "https://notyoutube.com/watch?v=abc",
+            "https://youtube.com.example.com/watch?v=abc",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(download_module._video_format_selector(url), VIDEO_FORMAT_SELECTOR)
+
+    def test_youtube_host_check_has_a_single_implementation(self) -> None:
+        """「是否 YouTube」只在 `download.is_youtube_url` 判定，远程转写腿不得另抄一份主机集合。"""
+
+        from xvt.pipeline.transcription import remote
+
+        self.assertIs(remote.is_youtube_url, download_module.is_youtube_url)
+        remote_source = Path(remote.__file__).read_text(encoding="utf-8")
+        for host in ("youtu.be", "m.youtube.com", "www.youtube.com"):
+            self.assertNotIn(f'"{host}"', remote_source, host)
+        self.assertTrue(download_module.is_youtube_url("https://youtu.be/abc"))
+        self.assertFalse(download_module.is_youtube_url("https://youtube.com.example.com/x"))
+
+    def test_format_sort_args(self) -> None:
+        # None 时与本期之前硬编码的那组参数逐字节相同。
+        self.assertEqual(
+            download_module._format_sort_args(None), ["--format-sort-force", "-S", "lang,res"]
+        )
+        self.assertEqual(
+            download_module._format_sort_args(1080), ["--format-sort-force", "-S", "lang,res:1080"]
+        )
+        self.assertEqual(
+            download_module._format_sort_args(720), ["--format-sort-force", "-S", "lang,res:720"]
+        )
+
+    def test_probe_and_download_carry_the_same_sort_args(self) -> None:
+        for url in ("https://youtu.be/abc", "https://example.com/video"):
+            for cap, sort in ((None, "lang,res"), (1080, "lang,res:1080")):
+                with self.subTest(url=url, cap=cap):
+                    probe, download = self._direct_download_calls(url, max_resolution=cap)
+                    for command in (probe, download):
+                        self.assertIn("--format-sort-force", command)
+                        self.assertEqual(command[command.index("-S") + 1], sort)
+
+    def test_audio_only_download_has_no_sort_args(self) -> None:
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloaded = root / "source.m4a"
+
+            def runner(args, **kwargs):
+                calls.append(args)
+                downloaded.write_bytes(b"audio")
+                return CommandResult(tuple(args), 0, f"{downloaded}\n", "")
+
+            download_remote_media(
+                "https://youtu.be/abc", root, audio_only=True, max_resolution=1080, runner=runner
+            )
+        (command,) = calls
+        self.assertEqual(command[command.index("-f") + 1], "bestaudio/best")
+        self.assertNotIn("-S", command)
 
     def test_http_403_guides_continue_and_cookies(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -624,6 +709,37 @@ class DirectDownloadSpacePrecheckTest(unittest.TestCase):
             self.assertIn(flag, probe, flag)
             self.assertIn(flag, download, flag)
         self.assertEqual(probe[probe.index("-f") + 1], download[download.index("-f") + 1])
+        # 排序参数同理：预检本期之前不带 `-S`，会按与下载不同的排序选格式（红先）。
+        self.assertIn("-S", probe)
+        self.assertEqual(probe[probe.index("-S") + 1], download[download.index("-S") + 1])
+        self.assertEqual(
+            probe[probe.index("-S") - 1 : probe.index("-S") + 2],
+            download[download.index("-S") - 1 : download.index("-S") + 2],
+        )
+
+    def test_capped_probe_sorts_like_the_capped_download(self) -> None:
+        """预检对齐（红先）：带上限时预检按 `res:N` 选格式，否则会按 4K 估算体积误拒。"""
+
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloaded = root / "source.mp4"
+
+            def runner(args, **kwargs):
+                calls.append(args)
+                if "--dump-single-json" in args:
+                    return CommandResult(tuple(args), 0, "{}", "")
+                downloaded.write_bytes(b"video")
+                return CommandResult(tuple(args), 0, f"{downloaded}\n", "")
+
+            download_remote_media(
+                "https://example.com/video", root, max_resolution=1080, runner=runner
+            )
+
+        probe, download = calls
+        self.assertIn("-S", probe)
+        self.assertEqual(probe[probe.index("-S") + 1], "lang,res:1080")
+        self.assertEqual(download[download.index("-S") + 1], "lang,res:1080")
 
 
 if __name__ == "__main__":
