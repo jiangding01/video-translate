@@ -6,6 +6,9 @@
 
 ### Fixed
 
+- **YouTube 多音轨视频不再只下到 360p。** 此前选择器 `bv*+ba/b` 让带原音的渐进流（如 18）排到纯视频流之前，多音轨视频于是只拿到 360p。YouTube 现在用 `bv+ba/b`，`lang` 只用于挑音轨；其他站点保留 `bv*+ba/b`（它们可能有比纯视频流更清晰的合并流）。实测同一份格式表，新代码选 `137+140-0`，旧代码选 `18`。
+- **容量预检与实际下载的格式排序对齐。** 预检此前不带 `-S`，估算的格式可能与真正下载的不是同一个；现在三处共用 `_format_sort_args`。
+
 - **原子 `xvt burn` 省略参数时，沿用 Job 持久化的媒体、字体和编码，与 `preview` 同口径。** 此前 `run --burn --target-font X` 之后再跑 `xvt burn JOB`，字体会被悄悄改回默认；`relink-source-media` 之后不带 `--media` 的 `xvt burn JOB` 一定找不到源媒体；纯音频 Job 即使持久化了烧录媒体也必须再传 `--media`。现在省略的媒体、字体、编码都沿用持久化目标，显式参数仍覆盖；输出路径不沿用，省略 `--output` 仍写 `artifacts/burned.mp4`。`--help` 里 `preview` 与 `burn` 的四个参数补上了回退说明，`--software` 的共享文案改成对所有命令都成立的写法。**残留**：原子 `burn` 仍不签发 v2 proof，所以它之后再跑 `continue` 仍会重烧一次。
 
 - **`relink-burned-output` 在远程源媒体失效时不再谎报「指纹过期」。** 远程 Job 登记的 `source_video` 被删或内容改写、而烧录指纹本身仍然匹配时，此前报 `fingerprint is stale`，让人去查一个没有过期的东西；现在报「源媒体内容无法核验」并指向 `continue`（重新下载并重烧）。指纹真的过期时文案不变。此外，工作流宣告完成前多了一道内部一致性终检（源字幕必须有效），只在内部不一致时触发。
@@ -35,6 +38,8 @@
 - **源选择不再把「没去要平台字幕」说成「平台没有字幕」。** 平台字幕是 opt-in，不传 `--youtube-subtitles` 就不会去取，而此前「没有候选」的两种成因共用 `platform_subtitles_missing` 一个原因码。2026-11-01 的真实验收量到了它的代价：同一个 Job 的 `remote_info` 记着 `subtitle_languages == ["en"]`，`source-selection.json` 却说平台字幕缺失，用户据此以为只能走 ASR——于是白跑一次 4 分钟转写、ASR 把产品名错听三次（两处 `Cloud`→`Claude`）、最后停在本可避免的人工修订。现在未请求时记新原因码 `platform_subtitles_not_requested`，`source_selected` 事件新增 `available_platform_subtitles`（平台可用的**人工**字幕语言），CLI 在这种情况下直接打出可复制的参数：`平台有 en 人工字幕未被使用；加 --youtube-subtitles --subtitle-language en 可改用，省去一次转写`。**本地文件输入的 Job 不受影响**：它没有「平台」可言，照旧记 `platform_subtitles_missing`，这条边界由 `plan_source_selection` 的调用方把关并有用例钉住。同一个原因码也用于 `--source-strategy subtitles` 的失败分支，那条的错误文案随之从指错原因改为直接给出 `--youtube-subtitles` 的出路。新字段只进事件不进 artifact——`source-selection.json` 的内容 checksum 被协议快照冻结，而平台有哪些人工字幕本来就记在 `remote_info` 里，无需重复。协议快照零 diff。
 
 ### Added
+
+- **`--max-resolution` 现在同时限制下载。** 探测、容量预检与直接下载共用同一个排序参数（`-S lang,res:N`：按短边、不超过 N 的优先，没有则选最小），`run` / `batch --burn --max-resolution N` 下载的源不会超过 N，省带宽与磁盘；Cookie 双路径比较改为同口径，不设上限时与原来逐一等价。`source.download.json` 字段不变，`reason` 在两侧都超上限时含义变为「更符合画质目标」，字段值保持不变。**已有 Job 的源不会自动重新下载**：`set-max-resolution N` → 删掉 `input/` 下的源视频 → `continue`；上限已持久化而源是原画时，同时删掉源视频和烧录成品再 `continue`。
 
 - **`run` / `batch` 新增 `--max-resolution N`（必须带 `--burn`），新增 `xvt set-max-resolution JOB N|none`：端到端 Job 现在可以持久化成品短边上限。** 上限写入 `config.workflow.max_resolution`（None 时 `job.json` 与 batch 文件都省略该键）；渲染腿、烧录腿与布局 QA 复用判定一律按成品画幅计算，原子 `burn` / `preview` 省略 `--max-resolution` 时沿用持久化值（要清除只能 `set-max-resolution JOB none`）。`set-max-resolution` 只写这一个字段、只适用于 `burn=True` 的 workflow Job，成品画幅不变时不写入并如实提示当前持久化值是否对这份源生效，取不到源画幅时退出码 2；写入后运行 `continue` 按新画幅重测重烧，遇 review 停下等待，用 `continue --acknowledge-subtitle-review` 确认。**兼容**：烧录指纹只在上限非 None 时带 `max_resolution` 键，没设上限的旧 Job 指纹逐字节不变，不会被误判重烧。**回滚注意**：设过上限的 batch 文件，旧代码加载时会 `TypeError`，需手工删掉 `batch.json` 里的 `workflow.max_resolution` 键。下载侧仍按原画（第二期）；码率按高度选，竖屏视频因此偏高，是既有行为。
 

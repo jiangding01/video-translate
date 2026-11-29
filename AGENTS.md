@@ -37,7 +37,7 @@ XVT 是一个本地优先的视频转写、字幕翻译和双语字幕烧录 CLI
 | `src/xvt/models.py` | Job、stage、artifact、cue 和 transcript 数据模型 |
 | `src/xvt/stages.py` | Stage 计划表：给定输入组合声明转写阶段跳过哪些 stage（先计划、后执行的单一事实来源） |
 | `src/xvt/job_store.py` | Job 创建、加载和原子写入 |
-| `src/xvt/download.py` | yt-dlp 检查、字幕下载、音频或视频下载。进度事件的速率有**预热闸门**：yt-dlp 的 `speed` / `eta` 是按该流 `start_time` 算的累计平均，`bv*+ba` 的每条流各自重置起点，所以当前流不足 3 秒一律不报；流序号按进度载荷的 `filename` 变化识别（只认这个键，退到 `tmpfilename` 会把一条流数成两条） |
+| `src/xvt/download.py` | yt-dlp 检查、字幕下载、音频或视频下载。**格式选择只有一处口径**：排序参数（`-S lang,res[:N]`，N 即 `--max-resolution`）只由 `_format_sort_args` 生成，探测、容量预检、直接下载三处共用，不得各拼各的；选择器由 `_video_format_selector(url)` 给出（YouTube 用 `bv+ba/b`，其他站点用 `bv*+ba/b`——非 YouTube 可能「合并流比纯视频流清晰」）；YouTube 判定的**唯一**实现是公有的 `is_youtube_url`（平台字幕补查也复用它）；Cookie 双路径的画质比较只经 `_quality_rank`，与 `res:N` 同口径。进度事件的速率有**预热闸门**：yt-dlp 的 `speed` / `eta` 是按该流 `start_time` 算的累计平均，`bv*+ba` 的每条流各自重置起点，所以当前流不足 3 秒一律不报；流序号按进度载荷的 `filename` 变化识别（只认这个键，退到 `tmpfilename` 会把一条流数成两条） |
 | `src/xvt/media.py` | ffprobe 媒体检查 |
 | `src/xvt/transcribe.py` | MLX Whisper 和 faster-whisper 适配 |
 | `src/xvt/segment.py` | 词级时间戳到字幕 cue 的分段；禁則処理（行首行尾禁则）的**唯一**谓词 `forbidden_break`——cue 边界有四个产出点（主循环的句末/停顿/超时切、`_soft_cut`、`_partition_words` 的宽度切，以及展示侧译文超宽换行 `wrap_target_lines`），四处都走它，新增切分出口必须接入 |
@@ -137,6 +137,12 @@ uv run --no-sync python .github/scripts/verify_layout_measurement.py
 ```
 
 它对 zh / ja / en 各真的调一次 `measure_bilingual_line_widths` 并断言报告自己的 `layout["measurement"] == "measured"`，**不是** `fc-list | grep cjk` 这类代理指标（「字体包在盘上」≠「fontconfig 解析得到那个家族」≠「libass 量得出包围盒」）。CI 两个平台都跑这一步，Linux 侧装 `fonts-noto-cjk`；该步**必须排在 `uv sync` 之后**（脚本 import xvt），不能像 ffmpeg 那两步一样提到最前。
+
+**格式选择的离线测试**同样不会在 CI 上运行：`tests/test_format_selection_offline.py` 用本机真实的 yt-dlp 对合成的格式表做选择（含 YouTube 多音轨、渐进流 18 带原音的回归），CI 没有安装 yt-dlp 所以会**跳过**（`pytest -rs` 可见）；动 `download.py` 的格式选择时**本地必跑**，并确认没有被跳过：
+
+```bash
+uv run --no-sync pytest -q tests/test_format_selection_offline.py -rs
+```
 
 涉及本机运行时依赖时，再执行：
 

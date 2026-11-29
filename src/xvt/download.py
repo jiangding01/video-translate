@@ -21,10 +21,57 @@ from xvt.process import CommandError, CommandResult, run_command
 CommandRunner = Callable[..., CommandResult]
 
 VIDEO_FORMAT_SELECTOR = "bv*+ba/b"
+# YouTube 只用纯视频流：多音轨视频里渐进流 18（640x360，自带音频）可能带原音的
+# `language_preference=10`，而纯视频流一律是 -1，于是 `-S lang,...` 下 `bv*` 会把 18 排到
+# 所有纯视频流之前，整段只下到 360p。`bv` 让 `lang` 只作用于 `ba` 挑原音音轨，视频只按
+# `res[:N]` 挑；没有纯视频流时照旧回退到 `b`。其他站点保留 `bv*`：有的站点合并流比纯视频流
+# 清晰（合并 1080p、纯视频 720p），`bv` 会把它们降到 720p。
+YOUTUBE_VIDEO_FORMAT_SELECTOR = "bv+ba/b"
+# 「是否 YouTube」的主机集合，只供 `is_youtube_url` 使用。
+_YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
+
+
+def is_youtube_url(url: str) -> bool:
+    """「是否 YouTube」的唯一判定：Cookie 双路径比较、选择器与平台字幕匿名补查共用。"""
+
+    return urlparse(url).hostname in _YOUTUBE_HOSTS
+
 
 # 探测都是纯元数据查询，秒级返回；给足余量后仍不返回按环境异常处理，不让一次探测
 # 把整条下载挂住。画质比较与容量预检两处共用这一个上限。
 _PROBE_TIMEOUT_SECONDS = 60
+
+
+def _video_format_selector(url: str) -> str:
+    """完整视频下载的 ``-f`` 选择器：YouTube 用 ``bv+ba/b``，其他站点用 ``bv*+ba/b``。"""
+
+    if is_youtube_url(url):
+        return YOUTUBE_VIDEO_FORMAT_SELECTOR
+    return VIDEO_FORMAT_SELECTOR
+
+
+def _format_sort_args(max_resolution: int | None) -> list[str]:
+    """选格式的排序参数，探测、容量预检与下载三处都只从这里取。
+
+    ``res:N`` 是 yt-dlp 自带的「不超过 N 的最高档，没有就取最小的那档」，``res`` 按
+    ``min(width, height)`` 即**短边**计算，与烧录侧 ``--max-resolution`` 同口径，竖屏同样成立。
+    """
+
+    sort = "lang,res" if max_resolution is None else f"lang,res:{max_resolution}"
+    return ["--format-sort-force", "-S", sort]
+
+
+def _quality_rank(width: int, height: int, max_resolution: int | None) -> tuple[int, int]:
+    """Cookie 双路径比较的画质排序键，越大越好，与 ``-S res:N`` 同口径。
+
+    不设上限时就是短边本身（首元素恒为 1）。有上限时：不超过上限的排在超出上限的之前；
+    不超过上限的之间短边越大越好；超出上限的之间短边越小越好（越接近目标）。
+    """
+
+    short = min(width, height)
+    if max_resolution is None or short <= max_resolution:
+        return (1, short)
+    return (0, -short)
 
 
 def _source_output_template(root: Path) -> str:
@@ -98,7 +145,11 @@ def _requested_size_bytes(parts: list[dict[str, Any]]) -> int | None:
 
 
 def _probe_video(
-    url: str, cookies: str | None, proxy: str | None, runner: CommandRunner
+    url: str,
+    cookies: str | None,
+    proxy: str | None,
+    runner: CommandRunner,
+    max_resolution: int | None = None,
 ) -> VideoSelection:
     command = [
         "yt-dlp",
@@ -108,10 +159,8 @@ def _probe_video(
         "--verbose",
         "--dump-single-json",
         "-f",
-        VIDEO_FORMAT_SELECTOR,
-        "--format-sort-force",
-        "-S",
-        "lang,res",
+        _video_format_selector(url),
+        *_format_sort_args(max_resolution),
     ]
     if cookies:
         command.extend(["--cookies-from-browser", cookies])
@@ -236,6 +285,7 @@ def _probe_download_size(
     proxy: str | None,
     anonymous: bool,
     runner: CommandRunner,
+    max_resolution: int | None = None,
 ) -> _DownloadSize:
     """只为容量预检探测所选格式的大小；拿不到一律降级成「不知道」。
 
@@ -247,7 +297,8 @@ def _probe_download_size(
 
     flag 照**下载命令**构造（而不是照 ``_probe_video``：它在无 Cookie 时总加
     ``--ignore-config``，而直接下载路径只在 ``_anonymous`` 时才加）。探测与下载必须看到
-    同一组格式，否则量的不是要下的。
+    同一组格式，否则量的不是要下的——排序参数同理，与下载共用 ``_format_sort_args``，
+    否则带上限时会按 4K 估算体积、实际只下 1080p，把空间其实够用的下载误拒。
     """
 
     command = [
@@ -259,6 +310,7 @@ def _probe_download_size(
         "--dump-single-json",
         "-f",
         selector,
+        *_format_sort_args(max_resolution),
     ]
     if anonymous:
         command.append("--ignore-config")
@@ -300,9 +352,14 @@ def _download_compared_video(
     proxy: str | None,
     event_sink: EventSink | None,
     runner: CommandRunner,
+    max_resolution: int | None = None,
 ) -> Path:
-    configured = _probe_video(url, cookies, proxy, runner)
-    anonymous = _probe_video(url, None, proxy, runner)
+    configured = _probe_video(url, cookies, proxy, runner, max_resolution)
+    anonymous = _probe_video(url, None, proxy, runner, max_resolution)
+    # 画质高低一律按 `_quality_rank` 比，与 `-S res:N` 同口径：有上限时「恰好 1080p」胜过
+    # 「只能回退到 2160p」，不能沿用「短边越大越好」。不设上限时它就是短边本身。
+    configured_rank = _quality_rank(configured.width, configured.height, max_resolution)
+    anonymous_rank = _quality_rank(anonymous.width, anonymous.height, max_resolution)
     parsed = urlparse(url)
     expected_id = (
         parsed.path.strip("/").split("/")[0]
@@ -329,13 +386,13 @@ def _download_compared_video(
         configured.incomplete
         and not anonymous.incomplete
         and anonymous.original_audio == configured.original_audio
-        and min(anonymous.width, anonymous.height) >= min(configured.width, configured.height)
+        and anonymous_rank >= configured_rank
     )
     if (
         anonymous.original_audio
         and not configured.original_audio
         or anonymous.original_audio == configured.original_audio
-        and min(anonymous.width, anonymous.height) > min(configured.width, configured.height)
+        and anonymous_rank > configured_rank
         or clean_anonymous_tie
     ):
         if configured.has_audio and not anonymous.has_audio:
@@ -369,6 +426,7 @@ def _download_compared_video(
             proxy=proxy,
             event_sink=event_sink,
             runner=runner,
+            max_resolution=max_resolution,
             _selection=selected,
             _anonymous=access == "anonymous",
         )
@@ -399,7 +457,7 @@ def _download_compared_video(
             "reason": (
                 "anonymous_higher_resolution"
                 if access == "anonymous"
-                and min(selected.width, selected.height) > min(configured.width, configured.height)
+                and _quality_rank(selected.width, selected.height, max_resolution) > configured_rank
                 else "anonymous_clean_extraction"
                 if access == "anonymous" and configured.incomplete
                 else "anonymous_original_audio"
@@ -636,6 +694,7 @@ def download_remote_media(
     proxy: str | None = None,
     event_sink: EventSink | None = None,
     runner: CommandRunner = run_command,
+    max_resolution: int | None = None,
     _selection: VideoSelection | None = None,
     _anonymous: bool = False,
 ) -> Path:
@@ -648,11 +707,10 @@ def download_remote_media(
         not audio_only
         and cookies_from_browser
         and _selection is None
-        and urlparse(validated_url).hostname
-        in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+        and is_youtube_url(validated_url)
     ):
         return _download_compared_video(
-            validated_url, root, cookies_from_browser, proxy, event_sink, runner
+            validated_url, root, cookies_from_browser, proxy, event_sink, runner, max_resolution
         )
 
     if not audio_only and _selection is None:
@@ -662,11 +720,12 @@ def download_remote_media(
         _check_download_space(
             _probe_download_size(
                 validated_url,
-                VIDEO_FORMAT_SELECTOR,
+                _video_format_selector(validated_url),
                 cookies=cookies_from_browser,
                 proxy=proxy,
                 anonymous=_anonymous,
                 runner=runner,
+                max_resolution=max_resolution,
             ),
             root,
             event_sink,
@@ -698,12 +757,10 @@ def download_remote_media(
         command.extend(
             [
                 "-f",
-                _selection.format_id if _selection else VIDEO_FORMAT_SELECTOR,
+                _selection.format_id if _selection else _video_format_selector(validated_url),
                 "--merge-output-format",
                 "mp4",
-                "--format-sort-force",
-                "-S",
-                "lang,res",
+                *_format_sort_args(max_resolution),
             ]
         )
     if _anonymous:
