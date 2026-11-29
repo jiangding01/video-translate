@@ -822,6 +822,26 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
         {"word_transcript", "normalized_audio"} & valid_artifacts.keys()
     )
     if source_cues is None:
+        # 本模块对 pipeline 子模块一律函数级导入，见 _cue_retranslation_apply_command
+        # 等处的既有写法。
+        from xvt.pipeline.common import source_audio_missing_failure, source_revisions_at_risk
+
+        # T7：源 cue 丢失 / 失效而登记的是源文修订或重分段之后的版本。排在本块**最前面**、
+        # 早于 source_rebuild_requested 与全部 retryable：continue / resume 只要谓词命中就
+        # 在重新生成之前拒绝，status 必须同口径出声，否则会推荐 rebuild-source / continue
+        # 这类会静默丢修订或必然被拒的命令。重建中断的 Job 已摘掉 source_cues 登记，谓词
+        # 必然为假，不会抢掉「重建未完成」那条分支。分支内先判 E16：continue 的判定顺序是
+        # E16 在前（终态），推荐放弃命令之后的 continue 仍会被 E16 拒绝。
+        source_revisions = source_revisions_at_risk(job)
+        if source_revisions is not None:
+            if source_audio_missing_failure(job) is not None:
+                return _source_audio_missing_manual_fix(plan)
+            return plan(
+                "manual_fix",
+                f"{source_revisions}确认放弃这些修订时运行 drop-source-revisions，"
+                "之后再重新生成源字幕。",
+                primary_command=_job_command("drop-source-revisions", job_file),
+            )
         if job.config.get("source_rebuild_requested") is True and _source_can_be_rebuilt(
             job, valid_artifacts
         ):
@@ -883,10 +903,7 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
         # 推荐 continue 只会让它再白下一遍视频后原地失败（continue 本身也会提前拒绝）。
         # 排在上面三条 manual_fix 与两条 retryable 之后：E16 失败时 media.json 至多是
         # 合成的远程元数据、没有转写 checkpoint，那两条 retryable 本来就不成立。
-        # 本模块对 pipeline 子模块一律函数级导入，见 _cue_retranslation_apply_command
-        # 等处的既有写法。
-        from xvt.pipeline.common import source_audio_missing_failure
-
+        # source_audio_missing_failure 已在本块开头函数级导入。
         if source_audio_missing_failure(job) is not None:
             return _source_audio_missing_manual_fix(plan)
         parsed_input = urlparse(job.input)

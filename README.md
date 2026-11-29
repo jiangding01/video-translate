@@ -399,6 +399,22 @@ xvt drop-imported-translation JOB_FILE [--events-jsonl]
 </details>
 
 <details>
+<summary><code>xvt drop-source-revisions</code>：确认放弃源侧修订，让丢了源 cue 的 Job 能重新生成（advanced）</summary>
+
+```text
+xvt drop-source-revisions JOB_FILE [--events-jsonl]
+```
+
+- 位置参数：`job_file`。
+- 可选参数：`--events-jsonl`。
+- 背景：源 cue 有登记、文件却丢失或失效，而登记的是做过源文修订（`apply-source-review-fixes`）或重分段之后的版本时，重新生成只能得到修订前的基线，修订必然被回退，随后译文、渲染与烧录成品全部随之失效、需要重新翻译。因此 `continue` / `resume` 在重新生成**之前**以退出码 2 拒绝，Job 一个字节都不改；`status` 归 `manual_fix`，首选命令就是本命令。
+- 两条出口：把备份的源 cue 文件放回登记路径（唯一不丢任何东西的出口，拒绝文案里排第一）；或确认丢弃，运行本命令。
+- 动作：只从登记里摘掉 `source_review_revision` 与 `translation_resegmentation`（文件保留在原处），每项一条 `artifact_invalidated`；不碰 `source_cues` 登记、下游产物、stage、config 与源选择。之后 workflow Job 用 `continue`、原子 Job 用 `resume` 重新生成源字幕，并按既有规则失效译文与全部下游。重新生成需要的输入（Job 内字幕副本、`media.json`、转写 checkpoint 或原始媒体）不全时会失败，此时只能从备份恢复。
+- 放回备份要在放弃**之前**：源文修订放弃后再放回，源选择会被重新登记成 `asr` / `subtitles`（修订文本被记成非人工来源）；重分段放弃后再放回，选择不变，只丢那份重分段报告记录。
+- 源 cue 仍然有效，或没有可放弃的源侧修订记录时，以退出码 2 拒绝。
+</details>
+
+<details>
 <summary><code>xvt translate</code>：原子翻译入口</summary>
 
 ```text

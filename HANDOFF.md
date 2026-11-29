@@ -1,6 +1,8 @@
 # 项目交接说明
 
-更新时间：2026-11-29（HEAD `e6e91e7`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+更新时间：2026-11-29（HEAD `f054273`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+
+2026-11-29 **T7：源侧修订在源 cue 重新生成前先拒绝，新命令 `xvt drop-source-revisions JOB`。** 源 cue 有登记却丢失，而源文修订或重分段仍有效时，重新生成必然回退修订并重译。唯一只读谓词 `pipeline.common.source_revisions_at_risk` 命中时，`continue` / `resume` 以退出码 2 拒绝（Job 不改），`status` 归 `manual_fix`（块首、先判 E16），出口是放回备份或放弃命令（只摘两项登记，不删文件）；`rebuild-source` 与 `batch-continue` 零改动。放回备份要在放弃之前。残留：修订文件与记录一并丢失、只有译文人工修订时仍静默重新生成。29 条新测试，变异全杀，`/check` 一轮无高/中问题。见 [方案](docs/SOURCE_REVISION_REGEN_GUARD_PLAN.md)。
 
 2026-11-29 **E16 PR-b：需要转写的本地 Job 遇无声源，在转写入口给可读报错。** `transcription/local._reject_silent_source` 在 `_normalize_audio` 调 ffmpeg 之前判定：`media_info` 与 source 同源（`path == str(source)`、非合成的 `format_name="remote"`）且 `has_audio` 为假时，拒绝前**现场 `probe_media` 复核**（`resume` / `continue` 读旧 `media.json`，用户可能换了文件），仍无音轨才抛 `UserInputError`（退出码 2）；复核失败不拦、不刷新 `media.json`。出口按 `job.config["subtitles"]` 分两种：没给源字幕提示新建 Job 加 `--subtitles`；给了则提示去掉 `--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`。失败记在 `NORMALIZE_AUDIO`，`error_category=invalid_input`，本地 Job 的 `status` 归 `unrecoverable`。`media_info` 是 `_normalize_audio` 的 keyword-only 无默认参数。两轮 `/check`（第一轮 MEDIUM-1 两种文案、MEDIUM-2 复核已修，第二轮无问题），变异 9 + 5 个全被杀，新增 11 个用例。**残留（待决策）**：远程 Job 无声而下载闸门没拦时 `status` 仍推荐 `continue`；带字幕的 `rebuild-source --strategy asr` 遇无声源时 `status` 仍推荐它；`status` 原因文案不点出「没有音轨」；`run --source-strategy asr` 无 `--subtitles` 时两步才到出口。见 [方案](docs/E16_SILENT_DOWNLOAD_PLAN.md)、[恢复契约](docs/RECOVERY.md#转写入口的无声源拒绝e16-pr-b)。
 
@@ -32,7 +34,7 @@
 | Python | 3.11 及以上 |
 | 当前主线 | 先完成字幕质量与自适应源字幕闭环，再评估 App |
 | Job schema | v1（端到端目标为可选 `config.workflow` / `WorkflowConfig`） |
-| 自动化测试 | 1373 个测试、533 个子测试，全部通过（2026-11-29） |
+| 自动化测试 | 1403 个测试、535 个子测试，全部通过（2026-11-29） |
 | 静态检查 | Ruff lint 和 formatter 通过 |
 | 打包 | wheel 和 source distribution 已验证 |
 | CI | GitHub Actions（ubuntu + macos × Python 3.11/3.13 矩阵）跑 ruff、pytest、CLI 冒烟与 `uv build` |
@@ -92,7 +94,7 @@
 接手约定：按 AGENTS「迭代开发流程」八步走（`/think` 出方案存 `docs/` → 对抗审查 → 批准后开发 → `/check` 循环 → 更新文档 → 问过再提交 → 用户手动合并 → 拉取收尾）；每条一个 `feat/` 分支、串行开 PR；行为变化补测试且至少一条「不该红时不红」；改完同步 README / ARCHITECTURE / RECOVERY / CHANGELOG / 本文件，并全仓 `rg` 核旧口径残留。本文件受 `tests/test_handoff_budget.py` 守卫，新条目 ≤ 2KB、总量 ≤ 200 行 / 32KB。**头部「更新时间」那行一律写 `（HEAD <父提交>，main，工作树干净；写于 … 会话）`，即便改动要走 `feat/` 分支与 PR，也不要写「本条改动在 `feat/xxx` 上待合并」**：那是一个会变的未来状态，分支合并并删除后它当场过时，而没人会回头改——2026-10-23 至 24 这样连留了四条，每条都要事后补一次提交。父提交 hash 描述的是「这份文件所讲的代码基线」，是提交那一刻的事实，不会过时。
 
 1. **E16 遗留待决策**（[方案](docs/E16_SILENT_DOWNLOAD_PLAN.md)，[发现 E16](docs/REVIEW_FINDINGS_2026_11_01.md)）。PR-a、PR-b 已完成；以下均不在已批准范围，需先决策：修法 (c)（探测到 E16 形状时只对这一次下载追加 `--audio-multistreams`）；`status` 对「远程 Job 无声而下载闸门没拦」与「带字幕的 `rebuild-source --strategy asr` 遇无声源」仍推荐必然失败的命令，且本地无声失败的原因文案不点出「没有音轨」；`run --source-strategy asr` 无 `--subtitles` 时两步才到出口；原子 `burn` 补下载遇 E16 后再跑仍重下一遍；`status` 插入点之前的少数分支标记残留时可能推荐 `continue`（`continue` 拒绝兜底）；预检失败时不拦。
-2. **2026-11-28 审查：T2 已完成，剩下待用户决策与暂缓项**（[发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)；H1、M1、M2、L2、O1–O3、T1、N2、L1、L3、T3–T5 已修，T2 部分已修，「原子 burn 后 `continue` 仍重烧一次」属范围外残留）。待用户决策：N1（`burn=False` 的 Job 被原子 burn 改写交付 ASS 后与 QA 报告不自洽，现在只剩显式换字体一种触发）、T6（`status` 加 `source_cues_checksum` 交叉核对，发现已被弄坏的在途 Job）、T7（重新生成前先等人工确认修订）；暂缓：O4、O5（`cli.py` 拆分）；O6 已定为不做。
+2. **2026-11-28 审查：T2、T7 已完成，剩下待用户决策与暂缓项**（[发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)；H1、M1、M2、L2、O1–O3、T1、T7、N2、L1、L3、T3–T5 已修，T2 部分已修，「原子 burn 后 `continue` 仍重烧一次」属范围外残留）。待用户决策：N1（`burn=False` 的 Job 被原子 burn 改写交付 ASS 后与 QA 报告不自洽，现在只剩显式换字体一种触发）、T6（`status` 加 `source_cues_checksum` 交叉核对，发现已被弄坏的在途 Job）、暂缓：O4、O5（`cli.py` 拆分）；O6 已定为不做。
 3. **三行布局的行距**（观感，**落点已被实测推翻，重写如下；建议等 E2 的重测重渲在真实使用中跑过一轮**）。原落点「两种 Style 共用 `marginv=16`，只调样式参数」是在错误的机制理解上写的：双语不是两个事件，而是 `render.py` 里 `f"{target}\\N{{\\rSource}}{source}"` 的**单事件内换行**，`marginv` 只管整块距底边多远、`Source` 样式的 `marginv` 根本不参与定位。2026-11-01 用验收 Job 实渲四组证实：`marginv` 16→40 只让字幕整体上移、三行相对间距**一模一样**；缩小 `source_size` 反而让那道缝更窄（方向相反）。**真正能动它的只有在 `\N` 处插覆盖标签**（`\N{\fs<gap>}\h\N{\rSource}` 插一个小字号空行）。实渲标定：gap≈0.2×`target_size` 缝≈译文行距、0.3× 分组清晰、0.5× 过头像独立字幕；**用户 2026-11-01 表态不在意分组效果，取 0.2×**（4K 下 target_size=20 即 4），按比例算而非硬编码，但需再渲一组 1080p 确认小画幅成立。**连带代价**：要同步验证测量侧（`measure_bilingual_line_widths` 走另一处事件构造 `render.py:252`，插空行应不改行宽但须实测而非推断），且会让所有布局 QA 报告**再**失效一次——E2 刚失效过一次，建议等它的重测重渲在真实使用中跑过一轮再做。候选帧见会话临时目录（已失效，需要时按上述参数重渲）。
 4. **A2：翻译侧预算按阅读单位计并在 prompt 解释口径**（ROADMAP 近期已立项，**协议变更**）。`translate.py:458/540` 的 `max_target_characters` 改用 `textwidth.reading_units` 口径并去掉或重审 `character_limit=18` 封顶；`translation_provider.py` 翻译 prompt v5→v6、polish v3→v4 向模型说明「标点不计、CJK 下 Latin 半字」并加 BaoCut 的双向表述（`Length is part of correctness` + 预算不压过语义）；按 AGENTS 第 8 条重生成协议快照 golden；CHANGELOG 写明在途 API checkpoint 重置。**前置条件（2026-11-01 重写）**：原写「先拿到『模型因预算过紧砍掉术语』的真实样本」，但实测 21 个历史 Job **带术语表的是 0 个**——从没用过 `--glossary`，而没有术语表就不可能产生「砍掉术语」的样本。所以这条不是「等样本出现」，是**除非开始用 `--glossary` 跑真实任务，否则验证不了**。顺带排除一个伪信号：1636 条中译 cue 的「中译/源文字符比」中位数 0.31、<0.25 的 322 条，看着像过度压缩，但中英字符密度本就差约 3 倍，这个分布分不出「合理意译」与「被预算砍了」，**不可用作证据**。
 5. **先测量再决定的两条**（不要直接实现）：① 翻译响应「id 对但内容漂到邻句」的实际漂移率——BaoCut 用 `|源首词..源末词|` 引用标记检测，XVT 靠 id 对账抓不到。**2026-11-01 重写**：缺的不是数据而是**检测手段**。历史 Job 有 17 份可解析的译文响应（2246 条源 cue，结构统一为 `{items:[{id,text}]}`），但响应里**只有 id 与译文、没有任何可对账的冗余信息**；id 由协议保证永远正确，漂移发生在 text 内容里，工具手上没有能发现它的东西。所以要么先改协议加引用标记（协议变更），要么用推断性办法（长度偏离、相邻 cue 语义相似度）——而推断性办法本身要先验证有效性，否则统计出来的是噪声。**不要照原描述「写个只读脚本跑历史 Job」动手，那条路数据到位也走不通。** ② `duration_ms` 对译文质量有无贡献——BaoCut 实测去掉时间信息省 14% 输入；A/B 实测后再决定是否从 `TranslationItem` 去掉。
