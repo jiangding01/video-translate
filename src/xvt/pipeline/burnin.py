@@ -37,6 +37,7 @@ from xvt.recovery import atomic_translated_qa_rebuild_command, valid_artifact_pa
 from xvt.render import (
     AssStyleOptions,
     bilingual_ass_text,
+    effective_dimensions,
     resolved_style_binding,
     save_bilingual_ass,
 )
@@ -302,6 +303,7 @@ def preview_translated_job(
     hardware_encoding: bool | None = None,
     target_font: str | None = None,
     source_font: str | None = None,
+    max_resolution: int | None = None,
     event_sink: EventSink | None = None,
 ) -> Path:
     if cue_id is not None and start_seconds is not None:
@@ -344,10 +346,15 @@ def preview_translated_job(
     media_info = probe_media(media_path)
     if not media_info.has_video or not media_info.width or not media_info.height:
         raise ValueError("preview requires a video stream with known dimensions")
+    # 成品画幅：布局 QA、ASS、码率与媒体 QA 都按它；源媒体只用于解码与时长。
+    output_dimensions = effective_dimensions(media_info.width, media_info.height, max_resolution)
+    scaled = output_dimensions != (media_info.width, media_info.height)
+    output_width, output_height = output_dimensions
+    render_info = replace(media_info, width=output_width, height=output_height)
     _check_render_layout(
         job,
         load_cues(translated_path),
-        media_info,
+        render_info,
         AssStyleOptions(target_font=target_font, source_font=source_font),
         event_sink,
         persist=False,
@@ -424,8 +431,8 @@ def preview_translated_job(
     save_bilingual_ass(
         preview_cues,
         ass_path,
-        video_width=media_info.width,
-        video_height=media_info.height,
+        video_width=output_width,
+        video_height=output_height,
         options=AssStyleOptions(target_font=target_font, source_font=source_font),
     )
     add_artifact(job, "preview_ass", ass_path, event_sink)
@@ -434,10 +441,11 @@ def preview_translated_job(
         ass_path,
         output_path,
         hardware_encoding=hardware_encoding,
-        video_bitrate=recommended_video_bitrate(media_info.height),
+        video_bitrate=recommended_video_bitrate(output_height),
         duration_ms=end_ms - start_ms,
         start_ms=start_ms,
         clip_duration_ms=end_ms - start_ms,
+        output_dimensions=output_dimensions if scaled else None,
         progress_event_type=EventType.PREVIEW_PROGRESS,
         event_sink=event_sink,
     )
@@ -449,8 +457,12 @@ def preview_translated_job(
         issues.append("preview has no audio stream")
     elif preview_info.has_audio and preview_info.audio_codec != "aac":
         issues.append("preview audio codec is not AAC")
-    if (preview_info.width, preview_info.height) != (media_info.width, media_info.height):
-        issues.append("preview dimensions differ from source video")
+    if (preview_info.width, preview_info.height) != output_dimensions:
+        issues.append(
+            "preview dimensions differ from expected output dimensions"
+            if scaled
+            else "preview dimensions differ from source video"
+        )
     if abs(preview_info.duration_ms - (end_ms - start_ms)) > 500:
         issues.append("preview duration differs by more than 500ms")
     if issues:
@@ -480,8 +492,16 @@ def burn_translated_job(
     target_font: str | None = None,
     source_font: str | None = None,
     persist_workflow_qa: bool = False,
+    max_resolution: int | None = None,
     event_sink: EventSink | None = None,
 ) -> Path:
+    if persist_workflow_qa and max_resolution is not None:
+        # 复用判定 `_reusable_rendered_layout` 仍按源画幅比对；工作流烧录腿的上限要等
+        # PR-b 接入，在此之前 fail closed，不让按源画幅渲染的 ASS 叠到缩放后的画面上。
+        raise ValueError(
+            "max_resolution is not supported on the workflow burn leg yet "
+            "(persist_workflow_qa=True)"
+        )
     job = load_job(job_file)
     if job.config.get("input_kind") == "subtitle":
         raise ValueError("burn-in requires media input")
@@ -521,6 +541,14 @@ def burn_translated_job(
         media_info = probe_media(media_path)
         if not media_info.has_video or not media_info.width or not media_info.height:
             raise ValueError("burn-in requires a video stream with known dimensions")
+        # 成品画幅：布局 QA、ASS、码率与媒体 QA 都按它；源媒体只用于解码与时长。
+        # 工作流烧录腿不传 max_resolution，此时 render_info 与 media_info 等值。
+        output_dimensions = effective_dimensions(
+            media_info.width, media_info.height, max_resolution
+        )
+        scaled = output_dimensions != (media_info.width, media_info.height)
+        output_width, output_height = output_dimensions
+        render_info = replace(media_info, width=output_width, height=output_height)
 
         translated = load_cues(translated_cues_path)
         style_options = AssStyleOptions(target_font=target_font, source_font=source_font)
@@ -537,7 +565,7 @@ def burn_translated_job(
             _check_render_layout(
                 job,
                 translated,
-                media_info,
+                render_info,
                 style_options,
                 event_sink,
                 persist=persist_workflow_qa,
@@ -565,8 +593,8 @@ def burn_translated_job(
             ass_path = save_bilingual_ass(
                 translated,
                 ass_path,
-                video_width=media_info.width,
-                video_height=media_info.height,
+                video_width=output_width,
+                video_height=output_height,
                 options=style_options,
             )
             add_artifact(job, "bilingual_ass", ass_path, event_sink)
@@ -582,8 +610,9 @@ def burn_translated_job(
             ass_path,
             output_path,
             hardware_encoding=hardware_encoding,
-            video_bitrate=recommended_video_bitrate(media_info.height),
+            video_bitrate=recommended_video_bitrate(output_height),
             duration_ms=media_info.duration_ms,
+            output_dimensions=output_dimensions if scaled else None,
             event_sink=event_sink,
         )
         add_artifact(job, "burned_video", burned_path, event_sink)
@@ -606,8 +635,12 @@ def burn_translated_job(
             media_report["issues"].append("output has no audio stream")
         elif burned_info.has_audio and burned_info.audio_codec != "aac":
             media_report["issues"].append("output audio codec is not AAC")
-        if (burned_info.width, burned_info.height) != (media_info.width, media_info.height):
-            media_report["issues"].append("output dimensions differ from source video")
+        if (burned_info.width, burned_info.height) != output_dimensions:
+            media_report["issues"].append(
+                "output dimensions differ from expected output dimensions"
+                if scaled
+                else "output dimensions differ from source video"
+            )
         if duration_delta_ms > 500:
             media_report["issues"].append("output duration differs by more than 500ms")
         if media_report["issues"]:

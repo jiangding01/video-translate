@@ -8,6 +8,8 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
+import pysubs2
+
 from xvt.errors import UserInputError
 from xvt.job_store import create_job, load_job, save_job
 from xvt.media import MediaInfo
@@ -15,10 +17,12 @@ from xvt.models import Artifact, Cue, StageName, StageStatus
 from xvt.pipeline import burn_translated_job, preview_translated_job
 from xvt.pipeline.burnin import _check_render_layout, _reusable_rendered_layout
 from xvt.pipeline.common import add_artifact, load_cues
+from xvt.qa import check_subtitles
 from xvt.recovery import file_checksum
 from xvt.render import (
     AssStyleOptions,
     FontGlyphError,
+    default_target_size,
     resolved_style_binding,
     save_bilingual_ass,
 )
@@ -1605,6 +1609,216 @@ class BurnPreviewPipelineTest(unittest.TestCase):
             self.assertEqual(result.read_bytes(), b"new")
             persisted = load_job(root / "jobs" / job.id / "job.json")
             self.assertEqual(persisted.stages["media_qa"].status, StageStatus.SUCCEEDED)
+
+
+def _media_info(path: Path, width: int, height: int, *, duration_ms: int = 30000) -> MediaInfo:
+    return MediaInfo(
+        str(path), duration_ms, 5, "mp4", width, height, 30.0, "h264", "aac", True, True
+    )
+
+
+class MaxResolutionPipelineTest(unittest.TestCase):
+    """原子 burn / preview 的 `max_resolution`：布局 QA、ASS、码率与媒体 QA 都按成品画幅。"""
+
+    # 只替换 libass 行宽测量、ffprobe 与 FFmpeg，与同文件里已有用例同一口径。
+    _MEASURED = {(1, role): (120, 492) for role in ("source", "target")}
+
+    def _job(self, root: Path, media: Path) -> tuple[Path, Path]:
+        job = create_job(str(media), root)
+        artifacts = root / "jobs" / job.id / "artifacts"
+        artifacts.mkdir()
+        translated_path = artifacts / "translated-cues.json"
+        translated_path.write_text(
+            json.dumps(
+                [
+                    asdict(
+                        Cue(
+                            1,
+                            0,
+                            1000,
+                            "Hello",
+                            target_text="你好",
+                            source_language="en",
+                            target_language="zh-CN",
+                        )
+                    )
+                ]
+            ),
+            encoding="utf-8",
+        )
+        job.artifacts.append(
+            Artifact("translated_cues", str(translated_path), file_checksum(translated_path))
+        )
+        _register_translated_qa(job, artifacts)
+        return save_job(job), artifacts
+
+    def _run_burn(self, root: Path, *, source: tuple[int, int], output: tuple[int, int], **kwargs):
+        media = root / "input.mp4"
+        media.write_bytes(b"video")
+        job_file, artifacts = self._job(root, media)
+        infos = [
+            _media_info(media, *source, duration_ms=2000),
+            _media_info(artifacts / "burned.mp4", *output, duration_ms=2000),
+        ]
+        captured: dict = {}
+
+        def burn(_media, _subtitles, out, **burn_kwargs):
+            captured.update(burn_kwargs)
+            Path(out).write_bytes(b"burned")
+            return Path(out)
+
+        with (
+            patch("xvt.qa.measure_bilingual_line_widths", return_value=self._MEASURED),
+            patch("xvt.pipeline.burnin.probe_media", side_effect=infos),
+            patch("xvt.pipeline.burnin.burn_subtitles", side_effect=burn),
+            patch("xvt.pipeline.burnin.check_subtitles", wraps=check_subtitles) as check,
+        ):
+            try:
+                burn_translated_job(job_file, hardware_encoding=False, **kwargs)
+                error = None
+            except RuntimeError as raised:
+                error = raised
+        report = json.loads((artifacts / "media-qa.json").read_text(encoding="utf-8"))
+        return captured, check.call_args.kwargs, report, error, artifacts
+
+    def test_burn_uses_output_dimensions_for_layout_ass_bitrate_and_media_qa(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            captured, check_kwargs, report, error, artifacts = self._run_burn(
+                Path(directory), source=(3840, 2160), output=(1920, 1080), max_resolution=1080
+            )
+            ass = pysubs2.load(str(artifacts / "bilingual.ass"))
+
+        self.assertIsNone(error)
+        self.assertEqual(captured["output_dimensions"], (1920, 1080))
+        # 码率按 1080 选（5M），不是按源 2160 选（16M）。
+        self.assertEqual(captured["video_bitrate"], "5M")
+        self.assertEqual((check_kwargs["video_width"], check_kwargs["video_height"]), (1920, 1080))
+        # PlayRes 只随宽高比变化（固定 288 行高），画幅差异体现在字号档位上，见下一条。
+        self.assertEqual(ass.styles["Target"].fontsize, default_target_size(1080))
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["issues"], [])
+
+    def test_workflow_burn_leg_rejects_max_resolution_without_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            job_file, _ = self._job(root, media)
+            before = job_file.read_bytes()
+            with (
+                patch(
+                    "xvt.pipeline.burnin.probe_media", side_effect=AssertionError("probed")
+                ) as probe,
+                patch(
+                    "xvt.pipeline.burnin.burn_subtitles", side_effect=AssertionError("burned")
+                ) as burn,
+                self.assertRaisesRegex(ValueError, "workflow burn leg"),
+            ):
+                burn_translated_job(job_file, persist_workflow_qa=True, max_resolution=720)
+
+            self.assertEqual(job_file.read_bytes(), before)
+            probe.assert_not_called()
+            burn.assert_not_called()
+
+    def test_burn_scaled_to_720_uses_the_720_font_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, _, error, artifacts = self._run_burn(
+                Path(directory), source=(3840, 2160), output=(1280, 720), max_resolution=720
+            )
+            scaled_size = pysubs2.load(str(artifacts / "bilingual.ass")).styles["Target"].fontsize
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, _, _, artifacts = self._run_burn(
+                Path(directory), source=(3840, 2160), output=(3840, 2160)
+            )
+            unscaled_size = pysubs2.load(str(artifacts / "bilingual.ass")).styles["Target"].fontsize
+
+        self.assertIsNone(error)
+        self.assertEqual(scaled_size, default_target_size(720))
+        self.assertEqual(unscaled_size, default_target_size(2160))
+        self.assertNotEqual(scaled_size, unscaled_size)
+
+    def test_scaled_burn_media_qa_still_fails_on_wrong_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            # 负向控制：缩放了，但成品仍是源画幅（scale 没生效）。
+            _, _, report, error, _ = self._run_burn(
+                Path(directory), source=(3840, 2160), output=(3840, 2160), max_resolution=1080
+            )
+
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("output dimensions differ from expected output dimensions", report["issues"])
+        self.assertNotIn("output dimensions differ from source video", report["issues"])
+
+    def test_unscaled_burn_keeps_the_original_media_qa_message_and_filter(self) -> None:
+        for max_resolution in (None, 2160, 4320):
+            with self.subTest(max_resolution=max_resolution):
+                with tempfile.TemporaryDirectory() as directory:
+                    captured, _, report, error, _ = self._run_burn(
+                        Path(directory),
+                        source=(3840, 2160),
+                        output=(1920, 1080),
+                        max_resolution=max_resolution,
+                    )
+
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn("output dimensions differ from source video", report["issues"])
+                # 不缩放：不传输出画幅，滤镜串与旧版一致；码率按源画幅选。
+                self.assertIsNone(captured["output_dimensions"])
+                self.assertEqual(captured["video_bitrate"], "16M")
+
+    def test_preview_uses_output_dimensions_for_layout_ass_bitrate_and_media_qa(self) -> None:
+        for output_size, expect_error in (((1280, 720), False), ((3840, 2160), True)):
+            with self.subTest(output_size=output_size):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    media = root / "input.mp4"
+                    media.write_bytes(b"video")
+                    job_file, artifacts = self._job(root, media)
+                    infos = [
+                        _media_info(media, 3840, 2160),
+                        _media_info(artifacts / "preview.mp4", *output_size, duration_ms=1000),
+                    ]
+                    captured: dict = {}
+
+                    def burn(_media, _subtitles, out, **kwargs):
+                        captured.update(kwargs)
+                        Path(out).write_bytes(b"preview")
+                        return Path(out)
+
+                    with (
+                        patch("xvt.qa.measure_bilingual_line_widths", return_value=self._MEASURED),
+                        patch("xvt.pipeline.burnin.probe_media", side_effect=infos),
+                        patch("xvt.pipeline.burnin.burn_subtitles", side_effect=burn),
+                        patch(
+                            "xvt.pipeline.burnin.check_subtitles", wraps=check_subtitles
+                        ) as check,
+                    ):
+                        if expect_error:
+                            with self.assertRaisesRegex(RuntimeError, "expected output dimensions"):
+                                preview_translated_job(
+                                    job_file,
+                                    start_seconds=0,
+                                    duration_seconds=1,
+                                    hardware_encoding=False,
+                                    max_resolution=720,
+                                )
+                        else:
+                            preview_translated_job(
+                                job_file,
+                                start_seconds=0,
+                                duration_seconds=1,
+                                hardware_encoding=False,
+                                max_resolution=720,
+                            )
+                    ass = pysubs2.load(str(artifacts / "preview.ass"))
+
+                self.assertEqual(captured["output_dimensions"], (1280, 720))
+                self.assertEqual(captured["video_bitrate"], "3M")
+                self.assertEqual(
+                    (check.call_args.kwargs["video_width"], check.call_args.kwargs["video_height"]),
+                    (1280, 720),
+                )
+                self.assertEqual(ass.styles["Target"].fontsize, default_target_size(720))
 
 
 if __name__ == "__main__":

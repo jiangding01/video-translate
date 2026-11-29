@@ -132,6 +132,28 @@ def font_for_language(language: str | None, platform_name: str | None = None) ->
     return "Helvetica"
 
 
+def effective_dimensions(width: int, height: int, max_resolution: int | None) -> tuple[int, int]:
+    """成品画幅：短边不超过 ``max_resolution``，只缩小不放大。
+
+    ``max_resolution`` 为 None 或短边已不超过上限时原样返回。否则短边恰好设为 N
+    （N 为偶数，调用方保证），长边按比例换算后取最近的偶数——长边不受上限约束，
+    所以向最近偶数取整不会违反语义。
+    """
+
+    if max_resolution is None:
+        return width, height
+    short_side = min(width, height)
+    if short_side <= max_resolution:
+        return width, height
+
+    def scaled_even(value: int) -> int:
+        return 2 * round(value * max_resolution / short_side / 2)
+
+    if width <= height:
+        return max_resolution, scaled_even(height)
+    return scaled_even(width), max_resolution
+
+
 def default_target_size(video_height: int) -> int:
     if video_height <= 480:
         return 22

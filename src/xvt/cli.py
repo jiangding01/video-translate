@@ -269,6 +269,10 @@ _ARG_HELP: dict[str, str] = {
     ),
     "--target-font": "Font for the target-language subtitle line",
     "--source-font": "Font for the source-language subtitle line",
+    "--max-resolution": (
+        "Cap the short side of the output video at N pixels (even integer, 144-4320); "
+        "only shrinks, never upscales, and limits the output only, not the downloaded media"
+    ),
     "--start": "Preview start position in seconds; mutually exclusive with --cue",
     "--duration": "Preview duration in seconds",
 }
@@ -295,6 +299,24 @@ _CUE_HELP_MUST_MATCH_MANIFEST = (
     "manifest is recomputed from it and compared byte for byte, so a different order is "
     "rejected as a manifest mismatch"
 )
+
+
+_MAX_RESOLUTION_RANGE = (144, 4320)
+
+
+def _max_resolution_type(value: str) -> int:
+    """`--max-resolution` 的取值：144 到 4320 之间的偶数（短边恰好等于 N，舍入不突破上限）。"""
+
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from None
+    low, high = _MAX_RESOLUTION_RANGE
+    if not low <= number <= high or number % 2:
+        raise argparse.ArgumentTypeError(
+            f"must be an even integer between {low} and {high}, got {number}"
+        )
+    return number
 
 
 def _help_with_job_fallback(key: str) -> str:
@@ -950,6 +972,12 @@ def build_parser() -> argparse.ArgumentParser:
     preview_parser.add_argument("--target-font", help=_help_with_job_fallback("--target-font"))
     preview_parser.add_argument("--source-font", help=_help_with_job_fallback("--source-font"))
     preview_parser.add_argument(
+        "--max-resolution",
+        type=_max_resolution_type,
+        default=None,
+        help=_ARG_HELP["--max-resolution"],
+    )
+    preview_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
     )
 
@@ -970,6 +998,12 @@ def build_parser() -> argparse.ArgumentParser:
     burn_parser.add_argument("--proxy", help=_ARG_HELP["--proxy"])
     burn_parser.add_argument("--target-font", help=_help_with_job_fallback("--target-font"))
     burn_parser.add_argument("--source-font", help=_help_with_job_fallback("--source-font"))
+    burn_parser.add_argument(
+        "--max-resolution",
+        type=_max_resolution_type,
+        default=None,
+        help=_ARG_HELP["--max-resolution"],
+    )
     burn_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
     )
@@ -2724,6 +2758,7 @@ def _cmd_preview(arguments: argparse.Namespace) -> int:
         hardware_encoding=(None if arguments.software is None else False),
         target_font=arguments.target_font,
         source_font=arguments.source_font,
+        max_resolution=arguments.max_resolution,
         event_sink=event_sink,
     )
     if arguments.events_jsonl:
@@ -2948,6 +2983,7 @@ def _cmd_burn(arguments: argparse.Namespace) -> int:
         proxy=arguments.proxy,
         target_font=arguments.target_font,
         source_font=arguments.source_font,
+        max_resolution=arguments.max_resolution,
         event_sink=event_sink,
     )
     if arguments.events_jsonl:

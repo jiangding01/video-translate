@@ -16,7 +16,7 @@
 
 本文是 `status` / `continue` / `batch` / `batch-continue` / `xvt apply` / `relink-burned-output` / `relink-source-media` 共用恢复语义的单一来源。判定顺序、产物有效性口径、回填路由和烧录 proof 资格都以这里为准，其它文档不得另立说法。
 
-原子 `burn` 与 `preview` 省略媒体、字体、编码参数时沿用 Job 持久化的烧录目标（共用 `_atomic_render_settings`；显式参数覆盖，输出不沿用，原子 `burn` 仍不签发 v2 proof，所以之后 `continue` 仍会重烧一次）。它们对所选媒体、字体执行只读布局 QA，不覆盖正式 `translated_subtitle_qa` 或更新字幕 QA stage；布局检查失败时在渲染与烧录前拒绝。本地替代媒体或字体导致**布局失败**时 Job 不变（这条路径抛 `UserInputError`，`burn_translated_job` 的兜底刻意不把它记成 stage 失败）；远程媒体若在检查前下载，仍按原契约登记并持久化。临时媒体过短、画幅过窄或字体过宽不会污染原工作流的 QA，随后仍可按原目标 `continue`。只有 `run` / `continue` 按持久化目标执行烧录时，才保存布局报告并更新字幕 QA stage；新的 review 进入等待，error 仍失败。
+原子 `burn --max-resolution N` 缩放后的成品是一份导出副本：它在端到端 Job 上会让 `burned_video` 改指到这次的输出，Job 因此回到 `retryable`，`continue` 按原目标重烧原画（省略 `--output` 时还会覆写全尺寸的 `artifacts/burned.mp4`）；缩放后画幅上的布局 review 级问题没有确认入口，直接拒绝。原子 `burn` 与 `preview` 省略媒体、字体、编码参数时沿用 Job 持久化的烧录目标（共用 `_atomic_render_settings`；显式参数覆盖，输出不沿用，原子 `burn` 仍不签发 v2 proof，所以之后 `continue` 仍会重烧一次）。它们对所选媒体、字体执行只读布局 QA，不覆盖正式 `translated_subtitle_qa` 或更新字幕 QA stage；布局检查失败时在渲染与烧录前拒绝。本地替代媒体或字体导致**布局失败**时 Job 不变（这条路径抛 `UserInputError`，`burn_translated_job` 的兜底刻意不把它记成 stage 失败）；远程媒体若在检查前下载，仍按原契约登记并持久化。临时媒体过短、画幅过窄或字体过宽不会污染原工作流的 QA，随后仍可按原目标 `continue`。只有 `run` / `continue` 按持久化目标执行烧录时，才保存布局报告并更新字幕 QA stage；新的 review 进入等待，error 仍失败。
 
 **「Job 不变」只覆盖布局 QA 这一类失败，不是「原子命令不写 stage」。** 原子 `burn` 成功时就会推进 `render` / `burn` / `media_qa` 三个 stage，因此布局 QA 之外的失败同样按 stage 记账：临时 `--media` 不存在、没有视频流，或 ffprobe 探测损坏文件失败时，`stages.render` 会被记成 `failed` 并写入错误文本（退出码 3 属 `dependency_or_process`）。这只影响 stage 展示，不影响恢复判定——产物齐全时 `status` 仍给出 `recovery: complete`、`verify` 全 PASS，下一次成功的 `burn` / `continue` 会把 stage 推回 `succeeded`。如实记录而不是承诺更强的口径。
 
