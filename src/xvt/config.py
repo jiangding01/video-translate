@@ -36,3 +36,8 @@ DEFAULT_MIN_ALIGNMENT_CONFIDENCE = 0.55
 
 # 默认是否启用硬件编码烧录。
 DEFAULT_HARDWARE_ENCODING = True
+
+# 成品短边上限 `--max-resolution` 的合法取值范围（含两端，且必须为偶数）。偶数保证
+# 缩放后短边恰好等于 N，舍入不会突破上限。CLI 的参数类型与持久化 config 的读校验共用它。
+MAX_RESOLUTION_MIN = 144
+MAX_RESOLUTION_MAX = 4320

@@ -146,7 +146,7 @@ ffmpeg -y -f lavfi -i testsrc=size=3840x2160:rate=30:duration=2 \
 
 **2026-11-01 E9/E10 一并处理时明确排除，理由记下来免得下次当成「一行就能关」**：`huggingface_hub` 的进度条可以用 `HF_HUB_DISABLE_PROGRESS_BARS=1` 关掉，但关掉不是修。模型下载发生在 `mlx_whisper.transcribe` 里面，而 `transcribe.py:141` 的 `_start_mlx_heartbeat` 在那个调用**之前**就起了，所以下载期间 XVT 自己是有心跳的——问题是它打的是 `[进行中] 转写音频（mlx）  已运行 03:20`，**在下载 1.5 GB 模型的阶段这个标签是错的**，而且没有字节数和百分比。关掉 HF 那个条，等于把一处格式不一致换成一个错误的阶段标签加零进度细节。诚实的修法是把模型下载做成它自己的阶段、带自己的进度事件（接 `huggingface_hub` 的进度回调），那是独立一项。
 
-### E12 无法限制下载与烧录画质 — △ 推断，第一期 PR-a 已修，PR-b 待做
+### E12 无法限制下载与烧录画质 — △ 推断，第一期已修（PR-a #167、PR-b）；第二期下载侧待评估
 
 方案与分期见 [最大分辨率方案](MAX_RESOLUTION_PLAN.md)；PR-a 已给原子 `burn` / `preview` 加了 `--max-resolution`，持久化、`run` / `continue` 支持与 `set-max-resolution` 在 PR-b。
 

@@ -18,6 +18,8 @@ from xvt.config import (
     DEFAULT_PROVIDER,
     DEFAULT_SEGMENTATION_PRESET,
     DEFAULT_TIMEOUT_SECONDS,
+    MAX_RESOLUTION_MAX,
+    MAX_RESOLUTION_MIN,
 )
 from xvt.models import Job
 from xvt.translate import TranslationPolicy, translation_policy_from_dict
@@ -45,6 +47,7 @@ _KNOWN_FIELDS = frozenset(
         "hardware_encoding",
         "target_font",
         "source_font",
+        "max_resolution",
         "burn_fingerprint",
     }
 )
@@ -73,6 +76,8 @@ class WorkflowConfig:
     hardware_encoding: bool = DEFAULT_HARDWARE_ENCODING
     target_font: str | None = None
     source_font: str | None = None
+    # 成品短边上限（像素）；None 表示不限。只在烧录腿生效（持久化时要求 burn=True）。
+    max_resolution: int | None = None
     burn_fingerprint: str | None = None
     # 未知顶层字段；不参与相等比较，只负责 round-trip 保真。
     extras: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
@@ -102,6 +107,9 @@ class WorkflowConfig:
             "target_font": self.target_font,
             "source_font": self.source_font,
         }
+        # max_resolution 为 None 时省略：不设上限的 Job 与旧 Job 的 job.json 形状保持不变。
+        if self.max_resolution is not None:
+            data["max_resolution"] = self.max_resolution
         if self.burn_fingerprint is not None:
             data["burn_fingerprint"] = self.burn_fingerprint
         # 后写 extras，避免未知字段覆盖已知字段的权威值。
@@ -154,6 +162,7 @@ class WorkflowConfig:
         )
         target_font = _optional_str(data.get("target_font"), "target_font")
         source_font = _optional_str(data.get("source_font"), "source_font")
+        max_resolution = _optional_max_resolution(data.get("max_resolution"))
         burn_fingerprint = _optional_str(data.get("burn_fingerprint"), "burn_fingerprint")
         extras = {key: value for key, value in data.items() if key not in _KNOWN_FIELDS}
 
@@ -177,6 +186,7 @@ class WorkflowConfig:
             hardware_encoding=hardware_encoding,
             target_font=target_font,
             source_font=source_font,
+            max_resolution=max_resolution,
             burn_fingerprint=burn_fingerprint,
             extras=extras,
         )
@@ -258,6 +268,29 @@ def _optional_str(value: object, field: str) -> str | None:
 def _bool(value: object, field: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"workflow config {field} must be a boolean")
+    return value
+
+
+def _optional_max_resolution(value: object) -> int | None:
+    """成品短边上限：None，或 ``MAX_RESOLUTION_MIN``–``MAX_RESOLUTION_MAX`` 之间的偶数。
+
+    与 CLI 的 ``--max-resolution`` 同一取值范围。``bool`` 是 ``int`` 的子类，必须显式拒绝，
+    否则手改出来的 ``true`` 会被当成 1。不合法时报错而不是静默忽略：静默忽略等于悄悄
+    按原画烧录，用户以为设了上限。
+    """
+
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not MAX_RESOLUTION_MIN <= value <= MAX_RESOLUTION_MAX
+        or value % 2
+    ):
+        raise ValueError(
+            "workflow config max_resolution must be null or an even integer between "
+            f"{MAX_RESOLUTION_MIN} and {MAX_RESOLUTION_MAX}"
+        )
     return value
 
 

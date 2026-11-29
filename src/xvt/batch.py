@@ -115,6 +115,10 @@ def _workflow_config(options: WorkflowOptions) -> dict[str, Any]:
     config.pop("output")
     config["cookies_from_browser"] = None
     config["proxy"] = None
+    # 不设上限时不写这个键：旧版本代码回滚后按 `WorkflowOptions(**batch["workflow"])`
+    # 重建选项，多出一个它不认识的键就会 TypeError。
+    if config.get("max_resolution") is None:
+        config.pop("max_resolution", None)
     if options.glossary:
         config["glossary"] = str(Path(options.glossary).expanduser().resolve())
     return _json_value(config)
