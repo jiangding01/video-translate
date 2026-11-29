@@ -156,7 +156,7 @@ uv run --no-sync xvt doctor
 uv build
 ```
 
-发版流程：升 `pyproject.toml` 与 `src/xvt/__init__.py` 版本号 → CHANGELOG 落版本节 → `uv build` → 合并 `main` 后打 annotated tag `vX.Y.Z` 并推送。历史版本 tag 已补齐（`v0.1.0`、`v0.1.1`）。
+发版流程：升 `pyproject.toml` 与 `src/xvt/__init__.py` 版本号 → **`uv lock`**（锁文件里记着项目自身版本，漏跑会让它停在旧版本：0.2.0 就是这样停在 0.1.1 直到 2026-11-29；CI 的 `uv sync --locked` 现在会直接拦下）→ CHANGELOG 落版本节 → `uv build` → 合并 `main` 后打 annotated tag `vX.Y.Z` 并推送。历史版本 tag 已补齐（`v0.1.0`、`v0.1.1`）。
 
 真实 YouTube、翻译 API 和整段烧录验收需要用户授权，并使用公开素材和用户自己的凭据。不要把这类测试加入默认测试套件。
 
