@@ -36,6 +36,59 @@ class BurnTest(unittest.TestCase):
         self.assertEqual(recommended_video_bitrate(1440), "9M")
         self.assertEqual(recommended_video_bitrate(2160), "16M")
 
+    def test_scales_before_burning_subtitles_when_output_dimensions_given(self) -> None:
+        command = build_burn_command(
+            Path("/tmp/input.mp4"),
+            Path("/tmp/subtitle.ass"),
+            Path("/tmp/output.mp4"),
+            output_dimensions=(1280, 720),
+        )
+
+        self.assertEqual(
+            command[command.index("-vf") + 1],
+            "scale=1280:720,ass=filename=/tmp/subtitle.ass",
+        )
+
+    def test_filter_is_unchanged_without_output_dimensions(self) -> None:
+        command = build_burn_command(
+            Path("/tmp/input.mp4"),
+            Path("/tmp/subtitle.ass"),
+            Path("/tmp/output.mp4"),
+            output_dimensions=None,
+        )
+
+        self.assertEqual(command[command.index("-vf") + 1], "ass=filename=/tmp/subtitle.ass")
+
+    def test_burn_subtitles_passes_output_dimensions_to_both_encoder_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            subtitles = root / "subtitle.ass"
+            media.write_bytes(b"video")
+            subtitles.write_text("subtitle", encoding="utf-8")
+            calls = []
+
+            def runner(args):
+                calls.append(args)
+                if len(calls) == 1:
+                    result = CommandResult(tuple(args), 1, "", "Cannot create compression session")
+                    raise CommandError(result)
+                return CommandResult(tuple(args), 0, "", "")
+
+            burn_subtitles(
+                media,
+                subtitles,
+                root / "out.mp4",
+                output_dimensions=(1280, 720),
+                runner=runner,
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("h264_videotoolbox", calls[0])
+        self.assertIn("libx264", calls[1])
+        for call in calls:
+            self.assertTrue(call[call.index("-vf") + 1].startswith("scale=1280:720,ass="))
+
     def test_builds_precise_preview_clip_command(self) -> None:
         command = build_burn_command(
             Path("/tmp/input.mp4"),

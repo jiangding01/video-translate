@@ -436,6 +436,38 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(return_code, 0)
                 self.assertIs(burn.call_args.kwargs["hardware_encoding"], expected)
 
+    def test_max_resolution_is_validated_and_forwarded_by_burn_and_preview(self) -> None:
+        for command, target in (
+            ("burn", "xvt.cli.burn_translated_job"),
+            ("preview", "xvt.cli.preview_translated_job"),
+        ):
+            for argv, expected in (([], None), (["--max-resolution", "720"], 720)):
+                with self.subTest(command=command, argv=argv):
+                    with patch(target, return_value=Path("/tmp/out.mp4")) as run:
+                        return_code = main([command, "/tmp/job.json", *argv])
+
+                    self.assertEqual(return_code, 0)
+                    self.assertEqual(run.call_args.kwargs["max_resolution"], expected)
+            for bad in ("143", "721", "142", "4322", "4320000", "0", "-720", "abc", "720.5"):
+                with self.subTest(command=command, rejected=bad):
+                    error_output = StringIO()
+                    with (
+                        patch(target) as run,
+                        redirect_stderr(error_output),
+                        self.assertRaises(SystemExit) as raised,
+                    ):
+                        main([command, "/tmp/job.json", "--max-resolution", bad])
+
+                    self.assertEqual(raised.exception.code, 2)
+                    run.assert_not_called()
+            for edge in ("144", "4320"):
+                with self.subTest(command=command, accepted=edge):
+                    with patch(target, return_value=Path("/tmp/out.mp4")) as run:
+                        self.assertEqual(
+                            main([command, "/tmp/job.json", "--max-resolution", edge]), 0
+                        )
+                    self.assertEqual(run.call_args.kwargs["max_resolution"], int(edge))
+
     def test_preview_leaves_encoding_unspecified_without_software_flag(self) -> None:
         with patch(
             "xvt.cli.preview_translated_job", return_value=Path("/tmp/preview.mp4")

@@ -23,7 +23,7 @@ from xvt.pipeline import (
     run_local_transcription,
 )
 from xvt.recovery import build_recovery_plan, file_checksum, verify_job
-from xvt.render import font_for_language
+from xvt.render import default_target_size, font_for_language
 from xvt.workflow import (
     WorkflowOptions,
     continue_workflow,
@@ -648,6 +648,69 @@ class EndToEndTest(unittest.TestCase):
             )
             self.assertIn("preview_ass", {artifact.kind for artifact in persisted.artifacts})
             self.assertIn("preview_video", {artifact.kind for artifact in persisted.artifacts})
+
+    def test_atomic_burn_with_max_resolution_shrinks_a_4k_source(self) -> None:
+        """原子 burn 的 `--max-resolution` 走真实 FFmpeg + libass：3840x2160 源、上限 720。
+
+        成品必须是 1280x720，媒体 QA 通过，写出的 ASS 按 720 档字号（而不是源 2160 的档位）。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input-4k.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x18202b:s=3840x2160:r=10:d=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=2",
+                    "-shortest",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    str(media),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            source = root / "source.srt"
+            source.write_text("1\n00:00:00,200 --> 00:00:01,500\nHello world.\n", encoding="utf-8")
+            translated = root / "translated.srt"
+            translated.write_text(
+                "1\n00:00:00,200 --> 00:00:01,500\n你好，世界。\n", encoding="utf-8"
+            )
+
+            job = run_local_transcription(media, root / "output", subtitles=source, language="en")
+            job_file = get_job_file(job)
+            apply_subtitle_translation(job_file, translated, target_language="zh-CN")
+            burned = burn_translated_job(job_file, hardware_encoding=False, max_resolution=720)
+
+            info = probe_media(burned)
+            persisted = load_job(job_file)
+            artifacts = {artifact.kind: Path(artifact.path) for artifact in persisted.artifacts}
+            media_report = json.loads(artifacts["media_qa"].read_text(encoding="utf-8"))
+            ass = pysubs2.load(str(artifacts["bilingual_ass"]))
+
+            self.assertEqual((info.width, info.height), (1280, 720))
+            self.assertEqual(media_report["status"], "pass")
+            self.assertEqual(media_report["issues"], [])
+            self.assertIs(persisted.stages[StageName.MEDIA_QA].status, StageStatus.SUCCEEDED)
+            self.assertEqual(ass.styles["Target"].fontsize, default_target_size(720))
+            self.assertNotEqual(default_target_size(720), default_target_size(2160))
 
 
 if __name__ == "__main__":
