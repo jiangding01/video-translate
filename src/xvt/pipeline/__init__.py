@@ -26,6 +26,7 @@ from xvt.pipeline.common import (
     is_subtitle_input,
     pending_translation_import_blocker,
     resolved_translation_policy,
+    source_audio_missing_failure,
     translation_source_media,
 )
 from xvt.pipeline.context import TranslationContextResult, build_translation_context
@@ -160,6 +161,7 @@ __all__ = [
     "resolved_translation_policy",
     "resume_job",
     "resume_remote_transcription",
+    "source_audio_missing_failure",
     "cue_retranslation_request",
     "cue_retranslation_waiting",
     "retranslate_cues",

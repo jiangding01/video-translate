@@ -878,6 +878,17 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
                 "存在 checksum 有效的转写 checkpoint，可以从断点继续。",
                 primary_command=_job_command(command, job_file),
             )
+        # E16：转写阶段的下载拿到了无声视频（ACQUIRE FAILED 带标记）。必须排在下面那条
+        # 「远程任务重新获取」的 retryable 之前：同一份格式清单交给 yt-dlp 结果是确定的，
+        # 推荐 continue 只会让它再白下一遍视频后原地失败（continue 本身也会提前拒绝）。
+        # 排在上面三条 manual_fix 与两条 retryable 之后：E16 失败时 media.json 至多是
+        # 合成的远程元数据、没有转写 checkpoint，那两条 retryable 本来就不成立。
+        # 本模块对 pipeline 子模块一律函数级导入，见 _cue_retranslation_apply_command
+        # 等处的既有写法。
+        from xvt.pipeline.common import source_audio_missing_failure
+
+        if source_audio_missing_failure(job) is not None:
+            return _source_audio_missing_manual_fix(plan)
         parsed_input = urlparse(job.input)
         if (
             workflow is not None
@@ -1282,7 +1293,10 @@ def _recovery_for_workflow(
     延迟导入 ``xvt.workflow``，避免 ``workflow → recovery → workflow`` 循环导入。
     """
 
-    from xvt.pipeline.common import pending_translation_import_blocker
+    from xvt.pipeline.common import (
+        pending_translation_import_blocker,
+        source_audio_missing_failure,
+    )
     from xvt.pipeline.semantic import semantic_review_satisfied
     from xvt.pipeline.translation import (
         REPAIR_POLISH_DRAFT_MANUAL_FIX_MESSAGE,
@@ -1485,6 +1499,14 @@ def _recovery_for_workflow(
             advance_steps=steps,
         )
 
+    if source_audio_missing_failure(job) is not None:
+        # E16 的第二个入口：烧录阶段补下载 `source_video` 拿到了无声视频（记为 RENDER
+        # FAILED）。排在全部等待、repair_polish_draft、「源媒体不在登记路径」与 relink 之后，
+        # 落到下面任何 retryable + continue 之前；那些分支都不会被它抢掉，而它们真能成立时
+        # 是更好的出口。不限于「计划只剩 render / burn」：continue 只要谓词命中就在任何
+        # 下载之前拒绝，计划里还有 translate 等步骤时推荐 continue 同样必然失败。
+        return _source_audio_missing_manual_fix(plan, advance_steps=steps)
+
     if "translate" in steps or "import_translation" in steps:
         # 这一步不一定会调用翻译提供方：Job 内留着已存译文时 `_ensure_translation`
         # 会把它重新套到当前源 cue 上。套不回去时 `continue` 必然在同一处失败且
@@ -1594,6 +1616,27 @@ def _pending_translation_import_manual_fix(
         primary_command=primary,
         alternative_commands=alternatives,
         advance_steps=steps,
+    )
+
+
+def _source_audio_missing_manual_fix(
+    plan: Callable[..., RecoveryPlan],
+    **data: Any,
+) -> RecoveryPlan:
+    """E16 失败后的 manual_fix 导航：不推荐任何命令，原因里写明根因与出口。
+
+    ``continue`` 必然再次失败（它在重新下载之前就以同一段诊断拒绝），所以推荐位为空；
+    ``relink-source-media`` 不支持远程 Job，远程 Job 也不能改指本地媒体，出口只能是新建 Job。
+    """
+
+    return plan(
+        "manual_fix",
+        "下载到的视频没有音轨，但该站点提供了音频格式：格式清单没有标注编码，"
+        "yt-dlp 合并时丢弃了音轨。同一份格式清单重试只会得到同一个结果；"
+        "请手动下载带音轨的视频，再用本地文件新建一个 run（已有字幕时可加 --subtitles）。"
+        "远程 Job 不能改指本地媒体，relink-source-media 不支持远程 Job。",
+        primary_command=None,
+        **data,
     )
 
 

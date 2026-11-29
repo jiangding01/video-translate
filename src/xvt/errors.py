@@ -56,3 +56,20 @@ class JobLockedError(XvtError):
 
     exit_code = ExitCode.LOCKED
     category = "locked"
+
+
+# E16「有音频格式却下到无声视频」的固定标记。``SourceAudioMissingError`` 的文案以它开头，
+# 经 ``set_stage`` 写进 ``job.json`` 的 ``record.error``；``status`` 与 ``continue`` 只能靠它
+# 识别这次失败（``error_category`` 只进事件、不进 ``job.json``）。纯 ASCII 字面量，
+# ``redact_text`` 不会改动它。
+SOURCE_AUDIO_MISSING_MARKER = "[source-audio-missing]"
+
+
+class SourceAudioMissingError(DependencyError):
+    """直接下载得到的视频没有音轨，而预检的格式清单里明明有音频格式（E16）。
+
+    同一份格式清单、同一版 yt-dlp 下结果是确定的，重试不会变好：出口是手动下载带音轨的
+    视频后，用本地文件新建 ``run``。
+    """
+
+    category = "source_audio_missing"

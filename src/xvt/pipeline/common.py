@@ -19,7 +19,7 @@ from xvt.artifacts import ArtifactKind, downstream_of
 # 保持 pipeline 各模块既有的 `checksum(path)` 调用名不变（34 处调用点零改动）。
 from xvt.checksums import file_checksum as checksum
 from xvt.download import inspect_remote
-from xvt.errors import UserInputError, XvtError
+from xvt.errors import SOURCE_AUDIO_MISSING_MARKER, UserInputError, XvtError
 from xvt.events import (
     EventSink,
     EventType,
@@ -407,6 +407,32 @@ def load_cues(path: Path) -> list[Cue]:
     except (AttributeError, TypeError) as error:
         raise ValueError(f"invalid cue artifact: {error}") from error
     return cues
+
+
+def source_audio_missing_failure(job: Job) -> str | None:
+    """Job 曾因 E16（有音频格式却下到无声视频）失败时返回那段诊断，否则 ``None``。
+
+    「E16 下载失败」的**唯一**只读谓词，``status`` 与 ``continue`` 共用。``error_category``
+    只进事件、不进 ``job.json``，所以只认持久化的 ``record.error`` 是否以
+    ``SOURCE_AUDIO_MISSING_MARKER`` 开头（``set_stage`` 先 ``redact_text`` 再落盘，标记是
+    纯 ASCII 字面量，不受影响）。
+
+    看**任意** stage：转写阶段的下载失败记到 ACQUIRE，烧录阶段补下载失败发生在
+    ``burn_translated_job`` 的 RENDER 记账里，记到 RENDER。同一份格式清单交给 yt-dlp 结果
+    是确定的，重跑只会再白下一遍视频，所以两处入口都要认。
+
+    严格只读：不写盘、不登记 artifact、不改 stage。
+    """
+
+    for record in job.stages.values():
+        error = record.error
+        if (
+            record.status is StageStatus.FAILED
+            and isinstance(error, str)
+            and error.startswith(SOURCE_AUDIO_MISSING_MARKER)
+        ):
+            return error
+    return None
 
 
 def pending_translation_import_blocker(job: Job, config: WorkflowConfig) -> str | None:

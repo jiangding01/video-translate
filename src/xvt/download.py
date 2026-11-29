@@ -13,7 +13,7 @@ from typing import Any, NoReturn
 from urllib.parse import parse_qs, urlparse
 
 from xvt.checksums import file_checksum
-from xvt.errors import DependencyError
+from xvt.errors import SOURCE_AUDIO_MISSING_MARKER, DependencyError, SourceAudioMissingError
 from xvt.events import EventSink, EventType, create_event
 from xvt.media import probe_media
 from xvt.process import CommandError, CommandResult, run_command
@@ -121,6 +121,50 @@ class _DownloadSize:
     size_bytes: int | None
     part_count: int
     format_id: str
+    # 全量 ``formats`` 里有没有音频格式（``_has_audio_format``）；预检失败或拿不到格式清单
+    # 时为 None，下载后的音轨核对按「不知道就不拦」处理。只有直接下载路径用它。
+    audio_available: bool | None = None
+
+
+# 常见的纯音频扩展名，供 ``_has_audio_format`` 的第四条判据使用。
+_AUDIO_EXTENSIONS = frozenset({"m4a", "mp3", "aac", "opus", "ogg", "oga", "wav", "flac", "weba"})
+
+
+def _positive_number(value: Any) -> bool:
+    return type(value) in {int, float} and math.isfinite(value) and value > 0
+
+
+def _has_audio_format(formats: list[Any]) -> bool:
+    """格式清单里有没有一条**明确是音频**的格式（E16 下载后音轨核对的前提）。
+
+    任意一条格式满足下列任一条即为真：
+
+    1. ``vcodec == 'none' and acodec != 'none'``：yt-dlp 自己判 ``ba`` 用的谓词，``acodec``
+       缺省也算。HLS ``EXT-X-MEDIA TYPE=AUDIO`` 生成的格式只有 ``vcodec: 'none'``，没有
+       ``acodec`` / ``abr`` / ``asr``、``ext`` 还是 ``mp4``，只有这一条认得出它；
+    2. ``acodec`` 是真实编码名（非空字符串，且不是 ``'none'``）；
+    3. ``abr`` 或 ``asr`` 为正数；
+    4. ``ext`` 属于常见音频扩展名。
+
+    storyboard（``mhtml``）显式写了 ``acodec: 'none'``，四条都不成立；E16 的视频流
+    ``vcodec`` 不是 ``'none'``、``acodec`` 缺省、没有 ``abr`` / ``asr``、``ext`` 为 ``mp4``，
+    同样四条都不成立。
+    """
+
+    for item in formats:
+        if not isinstance(item, dict):
+            continue
+        acodec = item.get("acodec")
+        if item.get("vcodec") == "none" and acodec != "none":
+            return True
+        if isinstance(acodec, str) and acodec and acodec != "none":
+            return True
+        if _positive_number(item.get("abr")) or _positive_number(item.get("asr")):
+            return True
+        ext = item.get("ext")
+        if isinstance(ext, str) and ext.casefold() in _AUDIO_EXTENSIONS:
+            return True
+    return False
 
 
 def _requested_size_bytes(parts: list[dict[str, Any]]) -> int | None:
@@ -330,6 +374,11 @@ def _probe_download_size(
         return unknown
     if not isinstance(data, dict):
         return unknown
+    # 音频格式按**全量** ``formats`` 判，不按 ``requested_formats``：E16 的要害正是 yt-dlp
+    # 选中的那一组里没有音频，而清单里其实有。拿不到列表就是「不知道」，不是「没有」。
+    all_formats = data.get("formats")
+    audio_available = _has_audio_format(all_formats) if isinstance(all_formats, list) else None
+    unknown = _DownloadSize(None, 1, selector, audio_available)
     requested = data.get("requested_formats") or [data]
     if not isinstance(requested, list):
         return unknown
@@ -342,7 +391,34 @@ def _probe_download_size(
         len(parts),
         # 空串也退回 selector：事件契约里 format_id 是「所选格式 ID」，不是空值。
         format_id if isinstance(format_id, str) and format_id else selector,
+        audio_available,
     )
+
+
+def _reject_silent_download(downloaded: Path, runner: CommandRunner) -> None:
+    """直接下载后的音轨核对：格式清单里有音频、下到的文件却没有音轨就 fail closed（E16）。
+
+    只在预检判出 ``audio_available is True`` 时调用——站点本身无声（False）或无从判断
+    （None）时不拦，远程无声视频是合法输入（平台字幕 + 烧录）。
+
+    删掉的只是本次调用产出的那一个文件：它还没登记成 artifact，留在 ``input/`` 里的话
+    yt-dlp 下次会认作已下载、直接复用，同一个错误原地复发。删除失败照样抛错，并写明残留路径。
+    """
+
+    info = probe_media(downloaded, runner=runner)
+    if info.has_audio:
+        return
+    message = (
+        f"{SOURCE_AUDIO_MISSING_MARKER} 下载到的视频没有音轨，但该站点提供了音频格式："
+        "格式清单没有标注编码，yt-dlp 合并时丢弃了音轨（已知 yt-dlp 行为，见 E16）。"
+        "同一份格式清单重试只会得到同一个结果；可手动下载带音轨的视频后，用本地文件新建 run"
+        "（已有字幕时加 --subtitles）。"
+    )
+    try:
+        downloaded.unlink()
+    except OSError:
+        message += f" 无声文件未能删除，请手动清理：{downloaded}"
+    raise SourceAudioMissingError(message)
 
 
 def _download_compared_video(
@@ -713,23 +789,21 @@ def download_remote_media(
             validated_url, root, cookies_from_browser, proxy, event_sink, runner, max_resolution
         )
 
+    direct_probe: _DownloadSize | None = None
     if not audio_only and _selection is None:
         # 这条路径（无 Cookie / 非 YouTube 的完整视频）没有任何探测数据，所以自己探一次。
         # audio_only 不做：`bestaudio/best` 通常是几十 MB，不值一次网络往返；`_selection`
         # 非空时是 `_download_compared_video` 递归进来的，那边已经预检过了。
-        _check_download_space(
-            _probe_download_size(
-                validated_url,
-                _video_format_selector(validated_url),
-                cookies=cookies_from_browser,
-                proxy=proxy,
-                anonymous=_anonymous,
-                runner=runner,
-                max_resolution=max_resolution,
-            ),
-            root,
-            event_sink,
+        direct_probe = _probe_download_size(
+            validated_url,
+            _video_format_selector(validated_url),
+            cookies=cookies_from_browser,
+            proxy=proxy,
+            anonymous=_anonymous,
+            runner=runner,
+            max_resolution=max_resolution,
         )
+        _check_download_space(direct_probe, root, event_sink)
 
     command = [
         "yt-dlp",
@@ -845,4 +919,8 @@ def download_remote_media(
         raise RuntimeError("yt-dlp reported a file outside the job directory") from error
     if not downloaded.is_file():
         raise RuntimeError(f"yt-dlp output file does not exist: {downloaded}")
+    # E16：只核对直接下载路径。Cookie 比较路径（`_selection` 非空）有自己的「选中格式有音频、
+    # 实际下载却没有」校验；纯音频下载的 `bestaudio/best` 要求 `vcodec == 'none'`，不受影响。
+    if direct_probe is not None and direct_probe.audio_available is True:
+        _reject_silent_download(downloaded, runner)
     return downloaded

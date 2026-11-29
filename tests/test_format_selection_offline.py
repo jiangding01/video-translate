@@ -162,6 +162,31 @@ CASES = {
         "mp4-1080",
         "mp4-1080",
     ),
+    # X1（E16 调研补的覆盖缺口）：渐进低清 + 纯视频高清 + 分离音频。两种选择器都必须
+    # 选「纯视频高清 + 分离音频」，不得退到自带音频的 360p 渐进流——以后改选择器（例如
+    # 调研里的 `b[acodec~=.]/...` 变体）会在这里现形。期望值来自本机 yt-dlp 离线实测。
+    "youtube_x1_progressive_low_video_only_high_split_audio": (
+        YOUTUBE_URL,
+        [
+            _progressive("mp4-360", 640, 360, 500, None, -1),
+            _video("dash-1080", 1920, 1080, 3000),
+            _video("dash-2160", 3840, 2160, 12000),
+            _audio("dash-audio", None, -1),
+        ],
+        "dash-1080+dash-audio",
+        "dash-2160+dash-audio",
+    ),
+    "generic_x1_progressive_low_video_only_high_split_audio": (
+        GENERIC_URL,
+        [
+            _progressive("mp4-360", 640, 360, 500, None, -1),
+            _video("dash-1080", 1920, 1080, 3000),
+            _video("dash-2160", 3840, 2160, 12000),
+            _audio("dash-audio", None, -1),
+        ],
+        "dash-1080+dash-audio",
+        "dash-2160+dash-audio",
+    ),
     "generic_merged_only_vimeo_hls": (
         GENERIC_URL,
         [

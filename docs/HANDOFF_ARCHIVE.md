@@ -8,6 +8,7 @@
 
 ## 日期目录
 
+- [2026-11-28](#2026-11-28)（2 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
 - [2026-10-31](#2026-10-31)（1 条）
@@ -19,6 +20,12 @@
 - [2026-10-17](#2026-10-17)（19 条）
 - [2026-10-11](#2026-10-11)（3 条）
 - [2026-10-04](#2026-10-04)（1 条）
+
+## 2026-11-28
+
+2026-11-28 **第 2 批修了三处小问题（M1 / M2 / L2）。** M1：`status` 只在源媒体完好时才推荐 `relink-burned-output`——本地媒体 stat 文件在不在，远程 Job 要求 `source_video` checksum 有效（取 recovery 已算好的结果，零额外哈希）；不满足时远程 Job 落到 `retryable`，推荐 `continue` 重新下载并重烧，不再推荐必然失败的命令。M2：下载进度里 `downloaded_bytes` 为 JSON null 或缺键时记「未知」，`percent` 为 null，字面 0 保留；事件的 `downloaded_bytes` 字段未知时仍输出 0（既有协议，未动）。L2：`--export-glossary` 的覆盖保护现在也保护 `artifacts/translation-context.json`，首次运行指向它会以退出码 2 拒绝。**影响**：不改 artifact、schema、事件类型。`/check` 无阻断；同类普查提出的「烧录 `--output` 指向 `media-qa.json` 会被覆写」实测 FFmpeg 报 `Unable to choose an output format`，不可触发，不修。新增低优 N2（relink 把源媒体 checksum 失效报成「fingerprint is stale」，只影响文案，待决策）。**待做**：第 3 批（O1–O3）。见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)、[修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)、[恢复与回填契约](docs/RECOVERY.md#烧录-proof-与成品重新关联资格)。
+
+2026-11-28 **增量审查产出 12 条发现，第 1 批修了 H1：烧录腿复用 ASS 前先确认它就是当前配置会渲染出的那一份。** 原子 `xvt burn --target-font B` 会覆写并重新登记 `artifacts/bilingual.ass`，之后工作流烧录腿的 `_reusable_rendered_layout` 因「checksum 有效」把它当渲染腿产物复用，成品是字体 B 而布局 QA 与 v2 proof 记的是 A，违反不可破坏约束 4。现在复用判定多了第七项绑定：磁盘 ASS 文本必须与按当前 cue、画幅和样式选项调 `render.bilingual_ass_text` 重渲的结果逐字相同（它与 `save_bilingual_ass` 共用私有的 `_bilingual_ass_file`），否则照旧重测重渲；渲染代码升级而 `wrap` 版本没升时同样拒绝复用。**影响**：不改 artifact、报告、事件、schema，协议快照零 diff，在途 Job 的报告与人工确认都不失效。`/check` 两轮无阻断，9 条拒绝用例变异验证全部转红。**待做**：第 2 批（M1+M2+L2）与第 3 批（O1–O3）按方案推进，L1、L3、O4–O6 与 N1 保持待决策。清单见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)，方案与实施记录见 [修复方案](docs/REVIEW_2026_11_28_FIX_PLAN.md)，契约见 [恢复与回填契约](docs/RECOVERY.md#烧录腿复用渲染腿的布局-qa-与-ass)。
 
 ## 2026-11-02
 

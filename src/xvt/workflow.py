@@ -20,7 +20,7 @@ from xvt.config import (
     DEFAULT_TIMEOUT_SECONDS,
     DEFAULT_TRANSLATION_STYLE,
 )
-from xvt.errors import InternalError, UserInputError, XvtError
+from xvt.errors import InternalError, SourceAudioMissingError, UserInputError, XvtError
 from xvt.events import EventSink, EventType, create_event, error_event_fields, job_event_fields
 from xvt.job_store import get_job_directory, get_job_file, load_job, save_job
 from xvt.models import Artifact, Job, StageName, StageStatus
@@ -55,6 +55,7 @@ from xvt.pipeline import (
     semantic_review_approved,
     semantic_review_satisfied,
     semantic_review_waiting,
+    source_audio_missing_failure,
     source_selection_matches,
     translation_polish_satisfied,
     translation_progress_rebuildable,
@@ -1853,6 +1854,13 @@ def continue_workflow(
             )
         )
     try:
+        # E16：上一次下载拿到了无声视频而站点明明有音频。同一份格式清单交给 yt-dlp 结果
+        # 是确定的，必须在**任何下载之前**拒绝，不让 continue 再白下一遍视频后原地失败。
+        # 放在转写腿判定之前，一处同时挡住转写腿（ACQUIRE）与烧录腿补下载（RENDER）两个
+        # 入口；在 try 里，照常发 WORKFLOW_FAILED。status 侧同一谓词归 manual_fix。
+        source_audio_missing = source_audio_missing_failure(job)
+        if source_audio_missing is not None:
+            raise SourceAudioMissingError(source_audio_missing)
         # source_srt 缺失说明转写腿在 QA/渲染处中断（例如 QA needs_review 后
         # 被人工确认放行）：与缺 source_cues 一样先补齐转写腿再推进。
         source_cues = valid_artifact_path(job, "source_cues")
