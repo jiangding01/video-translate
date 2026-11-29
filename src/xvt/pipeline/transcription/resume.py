@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlparse
@@ -16,11 +17,19 @@ from urllib.parse import urlparse
 from xvt.align import align_source_cues
 from xvt.artifacts import ArtifactKind, downstream_of
 from xvt.config import DEFAULT_ENGINE, DEFAULT_MIN_ALIGNMENT_CONFIDENCE
+from xvt.errors import UserInputError
 from xvt.events import EventSink, EventType, create_event, job_event_fields
 from xvt.job_store import get_job_directory, get_job_file, load_job, save_job, utc_now
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Cue, Job, StageName, StageStatus
-from xvt.pipeline.common import add_artifact, error_category, load_cues, set_stage, write_json
+from xvt.pipeline.common import (
+    add_artifact,
+    error_category,
+    load_cues,
+    set_stage,
+    source_revisions_at_risk,
+    write_json,
+)
 from xvt.pipeline.transcription.local import (
     _finish_subtitle_job,
     _load_transcript,
@@ -201,6 +210,16 @@ def _finish_resumed_source(
 
 def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> Job:
     job = load_job(job_file)
+    # T7：源 cue 丢失 / 失效而登记的是源侧修订之后的版本时，下面任何一条分支的重新生成
+    # 都会静默回退修订（register_source_cues 按 T1 失效完整下游）。在分支之前、任何
+    # set_stage 之前拒绝，Job 不改。rebuild-source 调本函数之前已摘掉 source_cues 登记与
+    # 源侧记录，谓词在那里天然为假。
+    source_revisions = source_revisions_at_risk(job)
+    if source_revisions is not None:
+        raise UserInputError(
+            f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
+            f"{shlex.quote(str(get_job_file(job)))}，再重新运行 resume。"
+        )
     if job.config.get("input_kind") == "subtitle":
         cues_path = valid_artifact_path(job, "source_cues")
         if cues_path:

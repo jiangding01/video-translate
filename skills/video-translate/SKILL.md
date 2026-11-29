@@ -103,6 +103,14 @@ Before starting, run `uv run --no-sync xvt doctor`. Use `uv run --no-sync xvt ..
 
    That clears both sources (the in-Job copy's registration and the persisted `translation_subtitles`), invalidates every downstream artifact, and keeps both files on disk; the Job is **not** finished afterwards — `continue` re-translates from scratch and may stop at an Agent wait. Do not reach for a plain `xvt translate` round to "drop" it: that only bypasses the problem and the same dead end returns after the next `rebuild-source`.
 
+   If `continue` / `resume` refuses with exit code 2 because the registered source cues are gone but a source-review revision or resegmentation is still valid (regenerating would silently roll those edits back and re-translate), `status` reports `manual_fix`. Preferred exit: put the backup of the source cues file back at its registered path. Otherwise, to confirm abandoning the revisions, run
+
+   ```bash
+   uv run --no-sync xvt drop-source-revisions "/path/to/job.json"
+   ```
+
+   It only removes the two revision registrations (files stay on disk); afterwards `continue` (workflow Job) or `resume` (atomic Job) regenerates the source subtitles and invalidates downstream per the usual rules, and fails if the inputs it needs (in-Job subtitle copy, `media.json`, transcription checkpoint, original media) are missing. Put a backup back **before** dropping, not after.
+
    To polish an existing checksum-valid translation on an end-to-end Job, run:
 
    ```bash

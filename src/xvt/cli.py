@@ -4,6 +4,7 @@ import re
 import shlex
 import signal
 import sys
+import textwrap
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -52,6 +53,7 @@ from xvt.pipeline import (
     complete_acknowledged_semantic_review,
     cue_retranslation_waiting,
     drop_imported_translation,
+    drop_source_revisions,
     inspect_input,
     interrupt_running_stage,
     pending_translation_import_blocker,
@@ -338,6 +340,44 @@ def _help_with_job_fallback(key: str) -> str:
     """给省略时**真的**会回退 Job 固化值的注册点拼上那句说明。"""
 
     return f"{_ARG_HELP[key]}. {_JOB_FALLBACK_SENTENCE}"
+
+
+# 「放回备份要在放弃之前」只能写在执行之前看得到的地方：放弃之后再说已经晚了。两种
+# 记录的后果不同，分开写。
+_DROP_SOURCE_REVISIONS_DESCRIPTION = "\n\n".join(
+    textwrap.fill(paragraph, width=78, subsequent_indent=indent)
+    for paragraph, indent in (
+        (
+            "Use when continue/resume refuses because the registered source cues are "
+            "missing or invalid while they are the result of a source review revision or "
+            "a resegmentation. This only unregisters source_review_revision and "
+            "translation_resegmentation (files are kept); regenerating the source cues "
+            "afterwards reverts those revisions and invalidates translations and every "
+            "downstream artifact.",
+            "",
+        ),
+        ("Restore a backup BEFORE running this if you have one; that loses nothing.", ""),
+        (
+            "  - source review revision: putting the revised source cue file back after "
+            "dropping re-registers the source selection as asr/subtitles by provenance, so "
+            "the revised text is recorded as non-human.",
+            "    ",
+        ),
+        (
+            "  - resegmentation: the source selection is already asr and still matches, so "
+            "putting the file back after dropping only loses the resegmentation report "
+            "record.",
+            "    ",
+        ),
+        (
+            "Regeneration afterwards (continue for workflow jobs, resume for atomic jobs) "
+            "fails when its inputs (the job's subtitle copy, media.json, a transcription "
+            "checkpoint or the original media) are incomplete; then only a backup can "
+            "recover the source cues.",
+            "",
+        ),
+    )
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -764,6 +804,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     drop_imported_translation_parser.add_argument("job_file", help=_ARG_HELP["job_file"])
     drop_imported_translation_parser.add_argument(
+        "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
+    )
+
+    drop_source_revisions_parser = subparsers.add_parser(
+        "drop-source-revisions",
+        help=("[advanced] Abandon source-side revisions so lost source cues can be regenerated"),
+        description=_DROP_SOURCE_REVISIONS_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    drop_source_revisions_parser.add_argument("job_file", help=_ARG_HELP["job_file"])
+    drop_source_revisions_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
     )
 
@@ -2371,6 +2422,31 @@ def _cmd_drop_imported_translation(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_drop_source_revisions(arguments: argparse.Namespace) -> int:
+    event_sink = _event_sink(arguments)
+    result = drop_source_revisions(arguments.job_file, event_sink=event_sink)
+    if arguments.events_jsonl:
+        # 只摘登记、不产出文件；被摘掉的 kind 与路径已由 artifact_invalidated 带出。
+        _complete(
+            arguments,
+            job_file=str(Path(arguments.job_file).expanduser().resolve()),
+            artifacts=[],
+        )
+        return 0
+    for kind, path in result.dropped:
+        _print_safe(f"已移出登记: {kind} {path}（文件保留在原处）")
+    quoted_job_file = shlex.quote(str(Path(arguments.job_file).expanduser().resolve()))
+    command = "continue" if result.workflow else "resume"
+    # 不走 _print_recovery_navigation：放弃之后 status 对部分 Job 会回到既有的「可续跑」
+    # 近似判断（可能报 unrecoverable，而 continue / resume 其实能走通），也不承诺一定能走通。
+    _print_safe(
+        f"下一步：xvt {command} {quoted_job_file} 重新生成源字幕，"
+        "源侧修订会被回退，译文与全部下游随之失效；重新生成需要的输入（Job 内字幕副本、"
+        "media.json、转写 checkpoint 或原始媒体）不全时会失败，此时只能从备份恢复。"
+    )
+    return 0
+
+
 def _cmd_translate(arguments: argparse.Namespace) -> int:
     event_sink = _event_sink(arguments)
     result = run_translation(
@@ -3083,6 +3159,7 @@ _COMMAND_DISPATCH: dict[str, Callable[[argparse.Namespace], int]] = {
     "apply-translation": _cmd_apply_translation,
     "import-translation": _cmd_import_translation,
     "drop-imported-translation": _cmd_drop_imported_translation,
+    "drop-source-revisions": _cmd_drop_source_revisions,
     "translate": _cmd_translate,
     "polish-translation": _cmd_polish_translation,
     "apply-polish-translation": _cmd_apply_polish_translation,
@@ -3132,6 +3209,7 @@ _JOB_MUTATING_COMMANDS = frozenset(
         "apply-translation",
         "import-translation",
         "drop-imported-translation",
+        "drop-source-revisions",
         "retranslate-cues",
         "apply-cue-retranslation",
         "resegment-translation",
