@@ -138,7 +138,7 @@ uv run --no-sync python .github/scripts/verify_layout_measurement.py
 
 它对 zh / ja / en 各真的调一次 `measure_bilingual_line_widths` 并断言报告自己的 `layout["measurement"] == "measured"`，**不是** `fc-list | grep cjk` 这类代理指标（「字体包在盘上」≠「fontconfig 解析得到那个家族」≠「libass 量得出包围盒」）。CI 两个平台都跑这一步，Linux 侧装 `fonts-noto-cjk`；该步**必须排在 `uv sync` 之后**（脚本 import xvt），不能像 ffmpeg 那两步一样提到最前。
 
-**格式选择的离线测试**同样不会在 CI 上运行：`tests/test_format_selection_offline.py` 用本机真实的 yt-dlp 对合成的格式表做选择（含 YouTube 多音轨、渐进流 18 带原音的回归），CI 没有安装 yt-dlp 所以会**跳过**（`pytest -rs` 可见）；动 `download.py` 的格式选择时**本地必跑**，并确认没有被跳过：
+**格式选择的离线测试**：`tests/test_format_selection_offline.py` 用真实的 yt-dlp 对合成的格式表做选择（含 YouTube 多音轨、渐进流 18 带原音的回归）。CI 用 `uv tool install` 装**固定版本**的 yt-dlp（与本机同版，升级节奏同 uv；它是运行时调用的外部 CLI，不进 `pyproject.toml` / `uv.lock`），并在 pytest 步骤设 `XVT_REQUIRE_YT_DLP=1`：找不到 yt-dlp 时这组测试**失败**而不是跳过，与 ass 滤镜、行宽测量两道能力断言同理。本地没有 yt-dlp 时照旧跳过（`pytest -rs` 可见），所以动 `download.py` 的格式选择时本地仍应确认它真的跑了：
 
 ```bash
 uv run --no-sync pytest -q tests/test_format_selection_offline.py -rs
