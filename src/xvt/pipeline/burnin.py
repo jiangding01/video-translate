@@ -156,7 +156,7 @@ def _check_render_layout(
 def _reusable_rendered_layout(
     job: Job,
     translated: list[Cue],
-    media_info: MediaInfo,
+    render_info: MediaInfo,
     options: AssStyleOptions,
 ) -> Path | None:
     """工作流烧录腿能否原样复用渲染腿已产出的译文布局 QA 与双语 ASS。
@@ -174,6 +174,8 @@ def _reusable_rendered_layout(
     - **画幅与 ASS 样式**：取自报告**自己**的 `layout` 块（`video_width` /
       `video_height` / `style_options` 自 Q4 起就落盘），因此是那份报告被测量时的
       真实输入，不是「现在的配置碰巧长这样」的推断。手改 `job.json` 字体也绕不过去。
+      比对对象是**成品**画幅（`render_info`，源画幅经 `effective_dimensions` 折算），
+      所以 `set-max-resolution` 改了上限之后，按旧画幅测出的报告当场复用不成立。
     - **实际字体与字号**：报告 `layout["resolved_style"]` 必须等于当前
       `render.resolved_style_binding()`。`style_options` 只记用户的显式覆盖，未指定时
       两台机器上它逐字节相同而真实字体一个是 Hiragino 一个是 Noto；这一项绑的是推导
@@ -182,7 +184,7 @@ def _reusable_rendered_layout(
       换行引入前的旧报告没有这个键，它量的是单行译文，而现在烧出去的是两行，一律不复用
       （fail closed），烧录腿照旧重测重渲。
     - **媒体时长**：报告没有记它，所以不推断**就地重判**——时长在整份报告里只影响
-      `outside_media` 这一条（error 级），直接按本次烧录真正要用的 `media_info`
+      `outside_media` 这一条（error 级），直接按本次烧录真正要用的 `render_info`
       重算一次，越界即拒绝复用；时长未知（0 / None）时同样拒绝，那时 `check_subtitles`
       的判定与报告里那次不可比。
     - **术语表**：两腿都调 `required_glossary_terms(job)`，同一个 Job 必然同值，
@@ -226,8 +228,8 @@ def _reusable_rendered_layout(
     if layout.get("measurement") != "measured":
         return None
     if (layout.get("video_width"), layout.get("video_height")) != (
-        media_info.width,
-        media_info.height,
+        render_info.width,
+        render_info.height,
     ):
         return None
     if layout.get("style_options") != asdict(options):
@@ -238,12 +240,12 @@ def _reusable_rendered_layout(
     # Linux 上逐字节相同而真实字体是 Hiragino 与 Noto，行宽并不一样。旧报告没有这个键，
     # 取值 None 自然不等，于是一律重测重渲——fail closed，与 wrap 引入时同口径。
     if layout.get("resolved_style") != resolved_style_binding(
-        translated, video_height=media_info.height, options=options
+        translated, video_height=render_info.height, options=options
     ):
         return None
-    if not media_info.duration_ms:
+    if not render_info.duration_ms:
         return None
-    if any(cue.start_ms < 0 or cue.end_ms > media_info.duration_ms for cue in translated):
+    if any(cue.start_ms < 0 or cue.end_ms > render_info.duration_ms for cue in translated):
         return None
     # 第七项：磁盘上的 ASS 必须就是当前配置现在会渲染出的那一份。前六项全部取自报告与
     # 当前配置，`valid_artifact_path` 只证明文件与登记的 checksum 一致——原子 `xvt burn`
@@ -252,8 +254,8 @@ def _reusable_rendered_layout(
         on_disk = ass_path.read_text(encoding="utf-8")
         expected = bilingual_ass_text(
             translated,
-            video_width=media_info.width,
-            video_height=media_info.height,
+            video_width=render_info.width,
+            video_height=render_info.height,
             options=options,
         )
     except (OSError, UnicodeError, ValueError):
@@ -269,10 +271,14 @@ def _atomic_render_settings(
     hardware_encoding: bool | None,
     target_font: str | None,
     source_font: str | None,
-) -> tuple[bool, str | None, str | None, str | None]:
+    max_resolution: int | None,
+) -> tuple[bool, str | None, str | None, str | None, int | None]:
     """原子 preview / burn 共用的省略参数决议：显式参数优先，省略时沿用持久化目标。
 
-    只沿用媒体、字体、编码三项；输出不沿用（原子命令不得覆写工作流的最终交付物）。
+    只沿用媒体、字体、编码与成品画幅上限四项；输出不沿用（原子命令不得覆写工作流的
+    最终交付物）。上限省略时沿用持久化值，与工作流烧录腿同口径——否则在带上限的 Job
+    上跑原子 `burn` / `preview` 会悄悄按原画出片。原子命令没有「显式清除上限」的写法，
+    要按原画出片就用 `set-max-resolution JOB none` 改持久化目标。
     `burn_media` 只会是已解析的本地绝对路径或 None：写入点只有 `workflow.py` 的
     `persisted_config`（先 `expanduser().resolve()`）与 `relink-source-media`，
     所以这里不为 URL 形态另设分支。
@@ -288,8 +294,10 @@ def _atomic_render_settings(
         target_font = workflow_config.target_font
     if source_font is None and workflow_config is not None:
         source_font = workflow_config.source_font
+    if max_resolution is None and workflow_config is not None:
+        max_resolution = workflow_config.max_resolution
     configured_media = workflow_config.burn_media if workflow_config is not None else None
-    return hardware_encoding, target_font, source_font, configured_media
+    return hardware_encoding, target_font, source_font, configured_media, max_resolution
 
 
 def preview_translated_job(
@@ -320,11 +328,14 @@ def preview_translated_job(
         raise ValueError("preview requires media input")
     translated_path = _assert_translated_qa_gate(job, action="preview")
 
-    hardware_encoding, target_font, source_font, configured_media = _atomic_render_settings(
-        job,
-        hardware_encoding=hardware_encoding,
-        target_font=target_font,
-        source_font=source_font,
+    hardware_encoding, target_font, source_font, configured_media, max_resolution = (
+        _atomic_render_settings(
+            job,
+            hardware_encoding=hardware_encoding,
+            target_font=target_font,
+            source_font=source_font,
+            max_resolution=max_resolution,
+        )
     )
     if media is not None:
         media_path = Path(media).expanduser()
@@ -495,23 +506,19 @@ def burn_translated_job(
     max_resolution: int | None = None,
     event_sink: EventSink | None = None,
 ) -> Path:
-    if persist_workflow_qa and max_resolution is not None:
-        # 复用判定 `_reusable_rendered_layout` 仍按源画幅比对；工作流烧录腿的上限要等
-        # PR-b 接入，在此之前 fail closed，不让按源画幅渲染的 ASS 叠到缩放后的画面上。
-        raise ValueError(
-            "max_resolution is not supported on the workflow burn leg yet "
-            "(persist_workflow_qa=True)"
-        )
     job = load_job(job_file)
     if job.config.get("input_kind") == "subtitle":
         raise ValueError("burn-in requires media input")
     # QA 门必须先于远程媒体下载，避免为一个注定被拒的 Job 白下载整段视频。
     translated_cues_path = _assert_translated_qa_gate(job, action="burn-in")
-    hardware_encoding, target_font, source_font, configured_media = _atomic_render_settings(
-        job,
-        hardware_encoding=hardware_encoding,
-        target_font=target_font,
-        source_font=source_font,
+    hardware_encoding, target_font, source_font, configured_media, max_resolution = (
+        _atomic_render_settings(
+            job,
+            hardware_encoding=hardware_encoding,
+            target_font=target_font,
+            source_font=source_font,
+            max_resolution=max_resolution,
+        )
     )
     current_stage = StageName.RENDER
     try:
@@ -541,8 +548,8 @@ def burn_translated_job(
         media_info = probe_media(media_path)
         if not media_info.has_video or not media_info.width or not media_info.height:
             raise ValueError("burn-in requires a video stream with known dimensions")
-        # 成品画幅：布局 QA、ASS、码率与媒体 QA 都按它；源媒体只用于解码与时长。
-        # 工作流烧录腿不传 max_resolution，此时 render_info 与 media_info 等值。
+        # 成品画幅：布局 QA、ASS、复用判定、码率与媒体 QA 都按它；源媒体只用于解码与时长。
+        # 工作流烧录腿传入持久化的上限，渲染腿经 `translation_qa_context` 按同一口径折算。
         output_dimensions = effective_dimensions(
             media_info.width, media_info.height, max_resolution
         )
@@ -557,7 +564,7 @@ def burn_translated_job(
         # `xvt burn` 不走这条（`persist_workflow_qa=False`）：它可以覆盖持久化目标之外
         # 的媒体与字体，必须按本次实参现场校验，而且它从不紧跟在渲染腿之后。
         reused_ass = (
-            _reusable_rendered_layout(job, translated, media_info, style_options)
+            _reusable_rendered_layout(job, translated, render_info, style_options)
             if persist_workflow_qa
             else None
         )

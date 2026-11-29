@@ -140,7 +140,7 @@ xvt run INPUT --output DIR [源字幕参数] [翻译参数] [烧录参数] [--fa
 - 源字幕与 ASR：`--engine`、`--language`、`--subtitles`、`--source-strategy`、`--align-subtitles`、`--min-alignment-confidence`、`--allow-low-confidence-alignment`、`--segmentation-preset`。
 - YouTube 访问：`--youtube-subtitles`、`--subtitle-language`、`--allow-auto-subtitles`、`--cookies-from-browser`、`--proxy`。
 - 翻译：`--translation-subtitles`、`--target-language`、`--translation-quality`、`--provider`、`--base-url`、`--model`、`--api-key-env`、`--batch-size`、`--max-retries`、`--timeout-seconds`、`--glossary`、`--translation-style`。
-- 烧录与输出：`--burn`、`--burn-media`、`--burn-output`、`--software`、`--target-font`、`--source-font`、`--events-jsonl`。
+- 烧录与输出：`--burn`、`--burn-media`、`--burn-output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`、`--events-jsonl`。`--max-resolution N`（成品短边上限，144–4320 的偶数）必须带 `--burn`，持久化进 workflow 配置，之后 `continue` 与原子 `burn` / `preview` 省略时都沿用它；渲染腿、布局 QA、ASS、码率与媒体 QA 都按成品画幅计算。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0（`awaiting_input` 是 Agent 协议的正常步骤，这是承诺不是疏漏）；需要脚本区分「完成」与「等待回填」时加上它，等待态返回退出码 10；旗标只改退出码，不发 `cli_failed`，Job / batch 状态与事件流完全不变。
 
 </details>
@@ -203,7 +203,7 @@ xvt batch INPUT_DIRECTORY --output DIR [--recursive] [转写/翻译/烧录参数
 - 扫描：`--recursive` 递归扫描子目录；默认只扫描顶层，不进子目录。
 - 转写：`--engine`、`--language`、`--source-strategy`、`--segmentation-preset`。
 - 翻译：`--target-language`、`--translation-quality`、`--provider`、`--base-url`、`--model`、`--api-key-env`、`--batch-size`、`--max-retries`、`--timeout-seconds`、`--glossary`、`--translation-style`。
-- 烧录与输出：`--burn`、`--software`、`--target-font`、`--source-font`、`--events-jsonl`。
+- 烧录与输出：`--burn`、`--software`、`--max-resolution`（必须带 `--burn`，每个 Job 各自持久化）、`--target-font`、`--source-font`、`--events-jsonl`。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0；加上它之后，「无失败条目、有等待条目」返回退出码 10；有失败条目仍返回 6（**6 优先于 10**，失败压过等待）。
 
 </details>
@@ -265,6 +265,20 @@ xvt relink-source-media JOB_FILE NEW_MEDIA [--events-jsonl]
 - 存量 v2 proof（缺可选字段 `source_media_identity`，即该 Job 上一次烧录早于该字段引入）仍会被接受并写入新路径，但指纹回退拿不到授权，`status` 会要求重烧一次（重烧后新 proof 即补上该字段）。
 - 远程 Job 不支持：媒体是 Job 内登记的下载产物，不是文件系统上的用户文件，「搬家」不适用；下载产物缺失时直接 `continue` 重新获取。
 - `status` 已经接入这条命令：源媒体不在登记路径、且 Job 有 checksum 有效的 v2 proof 时，恢复计划的首选命令就是 `xvt relink-source-media JOB NEW_MEDIA_PATH`（新路径是占位符，替换成媒体现在的位置即可）；只有 legacy fingerprint 的旧 Job 不提示它（对它们这条命令会失败），仍只提示把文件原样放回原路径。
+
+</details>
+
+<details>
+<summary><code>xvt set-max-resolution</code>：修改已有 Job 的成品画幅上限（advanced）</summary>
+
+```text
+xvt set-max-resolution JOB_FILE N|none
+```
+
+- 位置参数：`job_file`；`N|none`：成品短边上限（144–4320 的偶数），或 `none` 清除上限。
+- 只写 `config.workflow.max_resolution` 一个字段，只适用于 `burn=True` 的 workflow Job；不重烧、不改 artifact 登记。成品画幅不变时不写入，并如实提示当前持久化值对这份源是否生效；取不到源画幅时以退出码 2 拒绝。
+- 写入后运行 `xvt continue JOB`：烧录指纹因上限变化而失效，会按新画幅重测布局、重渲 ASS 并重烧。重测遇到 review 级问题时停下等待（此时 `status` 报 `manual_fix`），确认后用 `xvt continue JOB --acknowledge-subtitle-review`。
+- 持久化的上限为 None 时 `job.json` 与 batch 文件都省略该键，旧 Job 的烧录指纹逐字节不变。
 
 </details>
 
@@ -562,7 +576,7 @@ xvt preview JOB_FILE [--cue ID | --start SECONDS] [--duration SECONDS]
 
 - 位置参数：`job_file`。
 - 范围：`--cue` 与 `--start`（预览起点，单位为秒）互斥；`--duration` 默认 `15` 秒。
-- 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标，显式参数覆盖它。`--max-resolution N` 的含义同 `burn`（预览片段的短边不超过 N 像素）。
+- 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码、`--max-resolution` 沿用 Job 持久化的烧录目标，显式参数覆盖它。`--max-resolution N` 的含义同 `burn`（预览片段的短边不超过 N 像素）。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过与 `burn` 相同的 QA 门；`needs_review` 须已在端到端 Job 上确认。缺产物或 QA 未放行时以退出码 4（`workflow`）失败。
 
@@ -578,9 +592,9 @@ xvt burn JOB_FILE [--media PATH] [--output PATH] [--software] [--max-resolution 
 ```
 
 - 位置参数：`job_file`。
-- 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码沿用 Job 持久化的烧录目标（与 `preview` 同口径），显式参数覆盖它；**输出不沿用**，省略 `--output` 时照旧写 `artifacts/burned.mp4`。原子 `burn` 仍不签发 v2 proof。
-- `--max-resolution N`：成品**短边**不超过 N 像素。N 必须是 144–4320 的偶数，否则以退出码 2 拒绝；只缩小不放大，等比缩放；**只限制成品，下载仍按原画**。布局 QA、ASS 字号、码率与媒体 QA 都按成品画幅计算（需要缩放时媒体 QA 的文案是 `output dimensions differ from expected output dimensions`）。已有 Job 想要小成品：`xvt burn JOB --max-resolution 1080 --output /path/out.mp4`。
-- `--max-resolution` 的限制（PR-a）：① 原子 burn 在缩放后的画幅上重测布局，遇到 review 级问题时拒绝，**没有确认入口**；已确认过 `needs_review` 的 Job 只要发生缩放就一定被拒，因为确认记录绑定了画幅，出口要等后续的 `set-max-resolution` 加 `continue --acknowledge-subtitle-review`。② 在端到端 Job 上走这条路得到的是一份**导出副本**：`burned_video` 会改指到这次的输出，Job 回到 `retryable`，`continue` 会按原目标重烧原画。③ **省略 `--output` 时会覆写工作流的全尺寸成品 `artifacts/burned.mp4`**，所以建议配合 `--output` 使用。`run` / `batch` / `continue` 暂无此参数。
+- 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码、`--max-resolution` 沿用 Job 持久化的烧录目标（与 `preview` 同口径），显式参数覆盖它（没有「单次清除上限」的写法，要清除用 `set-max-resolution JOB none`）；**输出不沿用**，省略 `--output` 时照旧写 `artifacts/burned.mp4`。原子 `burn` 仍不签发 v2 proof。
+- `--max-resolution N`：成品**短边**不超过 N 像素。N 必须是 144–4320 的偶数，否则以退出码 2 拒绝；只缩小不放大，等比缩放；**只限制成品，下载仍按原画**。布局 QA、ASS 字号、码率与媒体 QA 都按成品画幅计算（需要缩放时媒体 QA 的文案是 `output dimensions differ from expected output dimensions`）。已有 Job 想要小成品：推荐 `xvt set-max-resolution JOB 1080` 再 `xvt continue JOB`（按新画幅重测重烧）；只想要一份不影响 Job 的导出副本时用 `xvt burn JOB --max-resolution 1080 --output /path/out.mp4`。
+- 原子 `burn --max-resolution` 的限制：① 它在缩放后的画幅上重测布局，遇到 review 级问题时拒绝，**没有确认入口**；已确认过 `needs_review` 的 Job 只要发生缩放就一定被拒，因为确认记录绑定了画幅，要走 `set-max-resolution` 加 `continue --acknowledge-subtitle-review`。② 在端到端 Job 上走这条路得到的是一份**导出副本**：`burned_video` 会改指到这次的输出，Job 回到 `retryable`，`continue` 会按持久化目标重烧。③ **省略 `--output` 时会覆写工作流的成品 `artifacts/burned.mp4`**，所以建议配合 `--output` 使用。下载侧的上限属于第二期，目前下载仍按原画。码率按高度选，竖屏视频因此偏高，这是既有行为。
 - 远程访问：`--cookies-from-browser`、`--proxy`。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过 fail-closed 的译文 QA 门；`needs_review` 须已在端到端 Job 上经 `continue --acknowledge-subtitle-review` 确认。QA 门在远程媒体下载之前执行。

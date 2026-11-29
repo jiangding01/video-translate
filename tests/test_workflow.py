@@ -4288,6 +4288,18 @@ class WorkflowReusesPipelineHelpersTest(unittest.TestCase):
     def test_error_category_helper_is_the_pipeline_implementation(self) -> None:
         self.assertIs(xvt.workflow.error_category, xvt.pipeline.common.error_category)
 
+    def test_burn_source_media_lookup_is_the_pipeline_implementation(self) -> None:
+        """`set-max-resolution` 的 no-op 判定与渲染腿必须读同一份源画幅（E12 PR-b）。
+
+        两边各取一遍，命令判出的「成品画幅不变」就可能与 `translation_qa_context` 真正
+        用的画幅对不上：要么白白写入触发重烧，要么该写的没写。
+        """
+
+        self.assertIs(
+            xvt.workflow.translation_source_media,
+            xvt.pipeline.common.translation_source_media,
+        )
+
     def test_batch_error_category_helper_is_the_pipeline_implementation(self) -> None:
         """`batch.py` 曾有第四份同样的副本，一并钉住。
 

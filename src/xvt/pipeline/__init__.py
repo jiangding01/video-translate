@@ -26,6 +26,7 @@ from xvt.pipeline.common import (
     is_subtitle_input,
     pending_translation_import_blocker,
     resolved_translation_policy,
+    translation_source_media,
 )
 from xvt.pipeline.context import TranslationContextResult, build_translation_context
 from xvt.pipeline.polish import (
@@ -173,6 +174,7 @@ __all__ = [
     "translation_polish_satisfied",
     "translation_progress_rebuildable",
     "translation_review_input_path",
+    "translation_source_media",
     "semantic_review_approved",
     "semantic_review_satisfied",
     "semantic_review_waiting",

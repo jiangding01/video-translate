@@ -712,6 +712,85 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(ass.styles["Target"].fontsize, default_target_size(720))
             self.assertNotEqual(default_target_size(720), default_target_size(2160))
 
+    def test_workflow_with_max_resolution_burns_a_4k_source_at_720p(self) -> None:
+        """工作流路径（`run --burn --max-resolution 720`）走真实 FFmpeg + libass。
+
+        3840x2160 源：渲染腿的 `qa-translated.json` 按成品画幅 1280x720 记 `layout`，
+        `bilingual.ass` 按 720 档字号，成品 1280x720 且媒体 QA 通过，Job 真的完成。
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input-4k.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x18202b:s=3840x2160:r=10:d=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=2",
+                    "-shortest",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    str(media),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            source = root / "source.srt"
+            source.write_text("1\n00:00:00,200 --> 00:00:01,500\nHello world.\n", encoding="utf-8")
+            translated = root / "translated.srt"
+            translated.write_text(
+                "1\n00:00:00,200 --> 00:00:01,500\n你好，世界。\n", encoding="utf-8"
+            )
+
+            result = run_workflow(
+                WorkflowOptions(
+                    input=str(media),
+                    output=root / "work",
+                    subtitles=source,
+                    translation_subtitles=translated,
+                    target_language="zh-CN",
+                    burn=True,
+                    hardware_encoding=False,
+                    max_resolution=720,
+                )
+            )
+
+            self.assertEqual(result.status, "completed")
+            job_file = result.job_file
+            persisted = load_job(job_file)
+            artifacts = {artifact.kind: Path(artifact.path) for artifact in persisted.artifacts}
+            report = json.loads(artifacts["translated_subtitle_qa"].read_text(encoding="utf-8"))
+            media_report = json.loads(artifacts["media_qa"].read_text(encoding="utf-8"))
+            ass = pysubs2.load(str(artifacts["bilingual_ass"]))
+            info = probe_media(artifacts["burned_video"])
+
+            self.assertEqual(require_workflow_config(persisted).max_resolution, 720)
+            self.assertEqual(
+                (report["layout"]["video_width"], report["layout"]["video_height"]), (1280, 720)
+            )
+            self.assertEqual((info.width, info.height), (1280, 720))
+            self.assertEqual(ass.styles["Target"].fontsize, default_target_size(720))
+            self.assertNotEqual(default_target_size(720), default_target_size(2160))
+            self.assertEqual(media_report["status"], "pass")
+            self.assertIs(persisted.stages[StageName.MEDIA_QA].status, StageStatus.SUCCEEDED)
+            self.assertEqual(build_recovery_plan(job_file).category, "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

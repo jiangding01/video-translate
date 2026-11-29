@@ -58,6 +58,7 @@ from xvt.pipeline import (
     source_selection_matches,
     translation_polish_satisfied,
     translation_progress_rebuildable,
+    translation_source_media,
 )
 from xvt.recovery import (
     build_recovery_plan,
@@ -66,6 +67,7 @@ from xvt.recovery import (
     subtitle_qa_failure_guidance,
     valid_artifact_path,
 )
+from xvt.render import effective_dimensions
 from xvt.segment import SEGMENTATION_PRESETS
 from xvt.translate import TranslationPolicy, load_translation_policy
 from xvt.workflow_config import (
@@ -164,6 +166,7 @@ class WorkflowOptions:
     hardware_encoding: bool = DEFAULT_HARDWARE_ENCODING
     target_font: str | None = None
     source_font: str | None = None
+    max_resolution: int | None = None
 
     def validate(self) -> None:
         subtitle_input = is_subtitle_input(self.input)
@@ -210,6 +213,8 @@ class WorkflowOptions:
             raise ValueError("--software requires --burn")
         if (self.target_font or self.source_font) and not self.burn:
             raise ValueError("--target-font and --source-font require --burn")
+        if self.max_resolution is not None and not self.burn:
+            raise ValueError("--max-resolution requires --burn")
         if (self.base_url or self.model) and not self.target_language:
             raise ValueError("--base-url and --model require --target-language")
         if self.glossary and not self.target_language:
@@ -255,6 +260,7 @@ class WorkflowOptions:
             hardware_encoding=self.hardware_encoding,
             target_font=self.target_font,
             source_font=self.source_font,
+            max_resolution=self.max_resolution,
         )
 
 
@@ -312,6 +318,10 @@ def _burn_fingerprint_for_media_identity(
     指纹载荷的格式是全部存量 v2 proof 的比对基准，**不得改动**。把媒体身份抽成参数
     只是为了让「用 proof 里登记的烧录时身份重算一次」成为可能：重算结果仍等于已登记
     指纹，就证明指纹差异**只**来自媒体身份，译文 cue、字体与编码选项都没有漂移。
+
+    唯一的扩展是可选键 ``max_resolution``：**只在上限不为 None 时**加入。不设上限的
+    Job（含全部存量 Job）载荷逐字节不变，指纹不变、不触发重烧、relink 照常可用；设置
+    或改变上限才让指纹变化，``continue`` 按新目标重烧。
     """
 
     translated_checksum = artifact_checksum_for(job, "translated_cues")
@@ -324,6 +334,8 @@ def _burn_fingerprint_for_media_identity(
         "target_font": config.target_font,
         "source_font": config.source_font,
     }
+    if config.max_resolution is not None:
+        payload["max_resolution"] = config.max_resolution
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -895,6 +907,70 @@ def relink_source_media(job_file: str | Path, media: str | Path) -> Path:
     set_workflow_config(job, replace(config, burn_media=str(media_path)))
     save_job(job)
     return media_path
+
+
+@dataclass(frozen=True, slots=True)
+class MaxResolutionChange:
+    """``set-max-resolution`` 的结果：是否写入、持久化的上限、成品画幅与源画幅。
+
+    未写入时 ``max_resolution`` 是**仍然持久化着的**那个值（可能不是用户这次传入的），
+    CLI 据此如实说明「上限还在、只是对当前源不生效」，而不是让用户以为已经清掉了。
+    """
+
+    written: bool
+    max_resolution: int | None
+    output_dimensions: tuple[int, int]
+    source_dimensions: tuple[int, int]
+
+
+def set_max_resolution(job_file: str | Path, max_resolution: int | None) -> MaxResolutionChange:
+    """修改持久化的成品短边上限（``None`` 即清除）；成品画幅不变时不写入。
+
+    这是修改**已持久化上限**的唯一入口，写法比照 ``relink_source_media``：只写
+    ``config.workflow.max_resolution`` 一个字段，不重烧、不碰 artifact 登记、不改 stage，
+    因此不发 artifact 事件。写入之后烧录指纹随上限值变化，``plan_advance_steps`` 排出
+    ``burn``；工作流烧录腿因报告画幅与新的成品画幅不一致而重测、重渲，出现 review 级
+    问题时停在等待，由 ``continue --acknowledge-subtitle-review`` 确认。
+
+    **成品画幅不变时不写入**：先按烧录源媒体的画幅（与 ``translation_qa_context`` 同一
+    来源 ``translation_source_media``）分别算出改动前后的 ``effective_dimensions``，
+    相同就原样返回、``job.json`` 一个字节都不改。否则指纹会因为上限值变了而变化，白白
+    触发一次完整重烧（例如对 720p 的源设 1080，或者 1080 改成 1440）。烧录指纹本身仍然
+    只看上限值，``status`` 的快路径不必为此额外探测源画幅。
+
+    只适用于带 ``config.workflow`` 且 ``burn=True`` 的 Job：上限只在烧录腿生效，没有
+    烧录目标时改了也没有任何一腿会按它重新渲染。源画幅取不到时 fail closed（拒绝而不是
+    盲写）：判不出是不是 no-op，而且那时烧录腿本身也跑不了。
+    """
+
+    requested_job_file = Path(job_file).expanduser().resolve()
+    job = load_job(requested_job_file)
+    if requested_job_file != get_job_file(job).resolve():
+        raise UserInputError("job file path does not match the Job's persisted identity")
+    try:
+        config = require_workflow_config(job)
+    except ValueError as error:
+        raise UserInputError("job has no persisted burned-video workflow goal") from error
+    if not config.burn:
+        raise UserInputError(
+            "max resolution only applies to a job with a burned-video goal (run with --burn)"
+        )
+    try:
+        media = translation_source_media(job, config)
+    except ValueError as error:
+        raise UserInputError(f"cannot determine the burn source media dimensions: {error}") from (
+            error
+        )
+    width, height = media.get("width"), media.get("height")
+    if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
+        raise UserInputError("burn source media has no known video dimensions")
+    before = effective_dimensions(width, height, config.max_resolution)
+    after = effective_dimensions(width, height, max_resolution)
+    if before == after:
+        return MaxResolutionChange(False, config.max_resolution, after, (width, height))
+    set_workflow_config(job, replace(config, max_resolution=max_resolution))
+    save_job(job)
+    return MaxResolutionChange(True, max_resolution, after, (width, height))
 
 
 def _current_artifacts(
@@ -1476,6 +1552,7 @@ def _ensure_burn(
         target_font=config.target_font,
         source_font=config.source_font,
         persist_workflow_qa=True,
+        max_resolution=config.max_resolution,
         event_sink=event_sink,
     )
     _record_burn_fingerprint(path, event_sink=event_sink)

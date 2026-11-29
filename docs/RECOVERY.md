@@ -16,7 +16,7 @@
 
 本文是 `status` / `continue` / `batch` / `batch-continue` / `xvt apply` / `relink-burned-output` / `relink-source-media` 共用恢复语义的单一来源。判定顺序、产物有效性口径、回填路由和烧录 proof 资格都以这里为准，其它文档不得另立说法。
 
-原子 `burn --max-resolution N` 缩放后的成品是一份导出副本：它在端到端 Job 上会让 `burned_video` 改指到这次的输出，Job 因此回到 `retryable`，`continue` 按原目标重烧原画（省略 `--output` 时还会覆写全尺寸的 `artifacts/burned.mp4`）；缩放后画幅上的布局 review 级问题没有确认入口，直接拒绝。原子 `burn` 与 `preview` 省略媒体、字体、编码参数时沿用 Job 持久化的烧录目标（共用 `_atomic_render_settings`；显式参数覆盖，输出不沿用，原子 `burn` 仍不签发 v2 proof，所以之后 `continue` 仍会重烧一次）。它们对所选媒体、字体执行只读布局 QA，不覆盖正式 `translated_subtitle_qa` 或更新字幕 QA stage；布局检查失败时在渲染与烧录前拒绝。本地替代媒体或字体导致**布局失败**时 Job 不变（这条路径抛 `UserInputError`，`burn_translated_job` 的兜底刻意不把它记成 stage 失败）；远程媒体若在检查前下载，仍按原契约登记并持久化。临时媒体过短、画幅过窄或字体过宽不会污染原工作流的 QA，随后仍可按原目标 `continue`。只有 `run` / `continue` 按持久化目标执行烧录时，才保存布局报告并更新字幕 QA stage；新的 review 进入等待，error 仍失败。
+原子 `burn --max-resolution N` 缩放后的成品是一份导出副本：它在端到端 Job 上会让 `burned_video` 改指到这次的输出，Job 因此回到 `retryable`，`continue` 按持久化目标重烧（要让缩放成为持久化目标，用 `set-max-resolution`）（省略 `--output` 时还会覆写全尺寸的 `artifacts/burned.mp4`）；缩放后画幅上的布局 review 级问题没有确认入口，直接拒绝。原子 `burn` 与 `preview` 省略媒体、字体、编码参数时沿用 Job 持久化的烧录目标（共用 `_atomic_render_settings`；显式参数覆盖，输出不沿用，原子 `burn` 仍不签发 v2 proof，所以之后 `continue` 仍会重烧一次）。它们对所选媒体、字体执行只读布局 QA，不覆盖正式 `translated_subtitle_qa` 或更新字幕 QA stage；布局检查失败时在渲染与烧录前拒绝。本地替代媒体或字体导致**布局失败**时 Job 不变（这条路径抛 `UserInputError`，`burn_translated_job` 的兜底刻意不把它记成 stage 失败）；远程媒体若在检查前下载，仍按原契约登记并持久化。临时媒体过短、画幅过窄或字体过宽不会污染原工作流的 QA，随后仍可按原目标 `continue`。只有 `run` / `continue` 按持久化目标执行烧录时，才保存布局报告并更新字幕 QA stage；新的 review 进入等待，error 仍失败。
 
 **「Job 不变」只覆盖布局 QA 这一类失败，不是「原子命令不写 stage」。** 原子 `burn` 成功时就会推进 `render` / `burn` / `media_qa` 三个 stage，因此布局 QA 之外的失败同样按 stage 记账：临时 `--media` 不存在、没有视频流，或 ffprobe 探测损坏文件失败时，`stages.render` 会被记成 `failed` 并写入错误文本（退出码 3 属 `dependency_or_process`）。这只影响 stage 展示，不影响恢复判定——产物齐全时 `status` 仍给出 `recovery: complete`、`verify` 全 PASS，下一次成功的 `burn` / `continue` 会把 stage 推回 `succeeded`。如实记录而不是承诺更强的口径。
 
@@ -317,6 +317,14 @@
 - **`relink` 的报错**：源媒体不在原路径时报「source media is missing: `<path>`」而不是「fingerprint is stale」——指纹并没有过期，是算不出来。方向不变（两者都拒绝），只是说对了原因。
 
 **媒体是永久搬家（而不是临时不在）时**，出口是下一节的 `xvt relink-source-media`，它把持久化路径指到新位置。**恢复导航已经接入它**：Job 具备 checksum 有效的 v2 proof 时 `primary_command` 就是 `xvt relink-source-media JOB NEW_MEDIA_PATH`，新路径位置是**占位符**——媒体搬到哪里只有用户知道，导航不猜（与 `relink-burned-output` 的 `EXISTING_VIDEO` 同款写法）。分类仍是 `manual_fix` 而不是 `awaiting_input`：这个状态确实需要人工给出新路径，而 `batch.py` 把 `manual_fix` 归入「绝不自动推进」，改分类会改变批处理语义。
+
+## 成品画幅上限（`max_resolution`）与 `set-max-resolution`
+
+`config.workflow.max_resolution`（成品短边上限）为 None 时 `job.json` 与 batch 文件都省略该键。**烧录派生指纹只在上限非 None 时加入 `max_resolution` 键**，所以没设上限的旧 Job 指纹逐字节不变（审查者分别用 main 与本分支代码实算，结果相同）；设置或改变上限会改变指纹，`continue` 因此重烧。
+
+渲染腿、烧录腿与 H1 复用判定一律按成品的有效画幅（`render.effective_dimensions`，源画幅经 `pipeline.common.translation_source_media` 唯一取得）出布局报告、渲 ASS 并比对；报告记的画幅是成品画幅，换上限后旧报告不复用，照旧现场重测重渲。
+
+`xvt set-max-resolution JOB N|none` 只写这一个字段（只适用于 `burn=True` 的 workflow Job，取不到源画幅时退出码 2 拒绝；成品画幅不变时不写入）。写入后 `continue` 按新画幅重测重烧；重测遇到 review 级问题时停下等待，此时 `status` 报 `manual_fix`（既有口径），用 `continue --acknowledge-subtitle-review` 确认。**回滚注意**：设过上限的 batch 文件，旧代码加载时会 `TypeError`，需手工删掉 `batch.json` 里的 `workflow.max_resolution` 键。
 
 ## 源媒体搬家后的路径重指
 

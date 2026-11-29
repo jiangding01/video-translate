@@ -23,6 +23,7 @@ from xvt.render import (
     AssStyleOptions,
     FontGlyphError,
     default_target_size,
+    effective_dimensions,
     resolved_style_binding,
     save_bilingual_ass,
 )
@@ -1069,6 +1070,124 @@ class BurnPreviewPipelineTest(unittest.TestCase):
             ]
             self.assertEqual((layout["video_width"], layout["video_height"]), (1920, 1080))
 
+    def _workflow_burn_with_cap(
+        self, *, report_size: tuple[int, int], max_resolution: int | None
+    ) -> dict:
+        """工作流烧录腿（`persist_workflow_qa=True`）带上限跑一次：源 1920x1080。
+
+        渲染腿的报告与 ASS 按 ``report_size`` 落盘——`_register_rendered_layout` 的 ASS
+        固定按 1920x1080 渲，这里按报告画幅重渲并重新登记，让复用判定的第七项（磁盘 ASS
+        与当前配置重渲逐字相同）只随画幅成立或不成立，不替画幅那一项拦人。
+        """
+
+        output = effective_dimensions(1920, 1080, max_resolution)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "xvt.qa.measure_bilingual_line_widths",
+                return_value={(1, "target"): (40, 492), (1, "source"): (27, 492)},
+            ) as measure,
+        ):
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            job, artifacts = self._burn_ready_job(root, media)
+            width, height = report_size
+            qa_path, ass_path = self._register_rendered_layout(
+                job, artifacts, video_width=width, video_height=height
+            )
+            save_bilingual_ass(
+                load_cues(artifacts / "translated-cues.json"),
+                ass_path,
+                video_width=width,
+                video_height=height,
+                options=AssStyleOptions(),
+            )
+            job.artifacts = [item for item in job.artifacts if item.kind != "bilingual_ass"]
+            job.artifacts.append(Artifact("bilingual_ass", str(ass_path), file_checksum(ass_path)))
+            job_file = save_job(job)
+            before_qa, before_ass = qa_path.read_bytes(), ass_path.read_bytes()
+            captured: dict = {}
+
+            def burn(_media, _subtitles, out, **kwargs):
+                captured.update(kwargs)
+                Path(out).write_bytes(b"burned")
+                return Path(out)
+
+            with (
+                patch(
+                    "xvt.pipeline.burnin.probe_media",
+                    side_effect=[
+                        _media_info(media, 1920, 1080, duration_ms=2000),
+                        _media_info(artifacts / "burned.mp4", *output, duration_ms=2000),
+                    ],
+                ),
+                patch("xvt.pipeline.burnin.burn_subtitles", side_effect=burn),
+            ):
+                burn_translated_job(
+                    job_file, persist_workflow_qa=True, max_resolution=max_resolution
+                )
+            layout = json.loads(qa_path.read_text(encoding="utf-8"))["layout"]
+            return {
+                "measure_calls": measure.call_count,
+                "measure_size": (
+                    (
+                        measure.call_args.kwargs["video_width"],
+                        measure.call_args.kwargs["video_height"],
+                    )
+                    if measure.called
+                    else None
+                ),
+                "qa_unchanged": qa_path.read_bytes() == before_qa,
+                "ass_unchanged": ass_path.read_bytes() == before_ass,
+                "layout_size": (layout["video_width"], layout["video_height"]),
+                "fontsize": pysubs2.load(str(ass_path)).styles["Target"].fontsize,
+                "output_dimensions": captured["output_dimensions"],
+                "stages": load_job(job_file).stages,
+            }
+
+    def test_workflow_burn_with_a_cap_reuses_a_layout_measured_at_the_capped_size(self) -> None:
+        """渲染腿已按成品画幅（上限折算后）测过：烧录腿按有效画幅比对，原样复用。
+
+        PR-a 在这里 fail closed（工作流腿与上限互斥），因为复用判定当时按源画幅比对；
+        PR-b 把比对改成 `render_info`，按成品画幅测的报告才复用得上。
+        """
+
+        result = self._workflow_burn_with_cap(report_size=(1280, 720), max_resolution=720)
+
+        self.assertEqual(result["measure_calls"], 0)
+        self.assertTrue(result["qa_unchanged"])
+        self.assertTrue(result["ass_unchanged"])
+        self.assertEqual(result["output_dimensions"], (1280, 720))
+        self.assertIs(result["stages"][StageName.MEDIA_QA].status, StageStatus.SUCCEEDED)
+
+    def test_workflow_burn_remeasures_a_source_size_layout_once_a_cap_applies(self) -> None:
+        """`set-max-resolution` 之后的情形：报告按源画幅测，上限要求 1280x720。
+
+        不得复用按源画幅测的报告与 ASS；现场按成品画幅重测、以 `persist=True` 写回报告，
+        并按 720 档字号重渲 ASS。
+        """
+
+        result = self._workflow_burn_with_cap(report_size=(1920, 1080), max_resolution=720)
+
+        self.assertEqual(result["measure_calls"], 1)
+        self.assertEqual(result["measure_size"], (1280, 720))
+        self.assertEqual(result["layout_size"], (1280, 720))
+        self.assertFalse(result["ass_unchanged"])
+        self.assertEqual(result["fontsize"], default_target_size(720))
+        self.assertEqual(result["output_dimensions"], (1280, 720))
+        self.assertIs(result["stages"][StageName.MEDIA_QA].status, StageStatus.SUCCEEDED)
+
+    def test_workflow_burn_without_a_cap_refuses_a_layout_measured_at_a_capped_size(self) -> None:
+        """负向控制：清除上限之后，按 1280x720 测的报告不得被源画幅的烧录复用。"""
+
+        result = self._workflow_burn_with_cap(report_size=(1280, 720), max_resolution=None)
+
+        self.assertEqual(result["measure_calls"], 1)
+        self.assertEqual(result["measure_size"], (1920, 1080))
+        self.assertEqual(result["layout_size"], (1920, 1080))
+        self.assertIsNone(result["output_dimensions"])
+
     def test_workflow_burn_refuses_to_reuse_a_layout_from_other_fonts(self) -> None:
         """复用必须绑定 ASS 样式：报告按别的字体测过时照旧现场重测。"""
 
@@ -1697,28 +1816,6 @@ class MaxResolutionPipelineTest(unittest.TestCase):
         self.assertEqual(ass.styles["Target"].fontsize, default_target_size(1080))
         self.assertEqual(report["status"], "pass")
         self.assertEqual(report["issues"], [])
-
-    def test_workflow_burn_leg_rejects_max_resolution_without_side_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            media = root / "input.mp4"
-            media.write_bytes(b"video")
-            job_file, _ = self._job(root, media)
-            before = job_file.read_bytes()
-            with (
-                patch(
-                    "xvt.pipeline.burnin.probe_media", side_effect=AssertionError("probed")
-                ) as probe,
-                patch(
-                    "xvt.pipeline.burnin.burn_subtitles", side_effect=AssertionError("burned")
-                ) as burn,
-                self.assertRaisesRegex(ValueError, "workflow burn leg"),
-            ):
-                burn_translated_job(job_file, persist_workflow_qa=True, max_resolution=720)
-
-            self.assertEqual(job_file.read_bytes(), before)
-            probe.assert_not_called()
-            burn.assert_not_called()
 
     def test_burn_scaled_to_720_uses_the_720_font_tier(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -31,7 +31,7 @@ from xvt.events import (
 from xvt.job_store import get_job_file, load_job, save_job, utc_now
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Artifact, Cue, Job, StageName, StageStatus, Word
-from xvt.render import AssStyleOptions
+from xvt.render import AssStyleOptions, effective_dimensions
 from xvt.subtitles import SUPPORTED_SUBTITLE_EXTENSIONS, load_subtitles
 from xvt.translate import (
     TranslationPolicy,
@@ -53,26 +53,49 @@ def is_subtitle_input(input_value: str) -> bool:
     return not parsed.scheme and Path(input_value).suffix.lower() in SUPPORTED_SUBTITLE_EXTENSIONS
 
 
-def translation_qa_context(job: Job) -> dict[str, Any]:
-    """候选 QA、修订预检与译文收尾使用同一媒体及字体上下文。"""
+def translation_source_media(job: Job, config: WorkflowConfig | None) -> dict[str, Any]:
+    """译文侧所依据的**源**媒体元数据（时长与源画幅）的唯一取法；纯字幕 Job 返回空表。
+
+    来源优先级：持久化的 ``burn_media``，否则 checksum 有效的 ``media_info``（若登记了
+    路径不同的 ``source_video`` 就改探测它）。``translation_qa_context`` 与
+    ``set-max-resolution`` 的「改动前后成品画幅是否相同」判定共用这一份——两边各取
+    一遍，命令判出的 no-op 就可能与渲染腿真正用的画幅对不上。
+    """
     from xvt.recovery import valid_artifact_path
 
-    config = get_workflow_config(job)
-    data: dict[str, Any] = {}
     if config is not None and config.burn_media:
-        data = asdict(probe_media(config.burn_media))
-    elif job.config.get("input_kind") != "subtitle":
-        path = valid_artifact_path(job, "media_info")
-        if path is None:
-            raise ValueError("translation QA requires checksum-valid media metadata")
-        data = json.loads(path.read_text(encoding="utf-8"))
-        source = valid_artifact_path(job, "source_video")
-        if source is not None and str(source) != data.get("path"):
-            data = asdict(probe_media(source))
+        return asdict(probe_media(config.burn_media))
+    if job.config.get("input_kind") == "subtitle":
+        return {}
+    path = valid_artifact_path(job, "media_info")
+    if path is None:
+        raise ValueError("translation QA requires checksum-valid media metadata")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    source = valid_artifact_path(job, "source_video")
+    if source is not None and str(source) != data.get("path"):
+        data = asdict(probe_media(source))
+    return data
+
+
+def translation_qa_context(job: Job) -> dict[str, Any]:
+    """候选 QA、修订预检与译文收尾使用同一媒体及字体上下文。
+
+    画幅是**成品**画幅：源画幅经 ``effective_dimensions`` 按持久化的 ``max_resolution``
+    折算。``bilingual.ass`` 与 ``qa-translated.json`` 描述的是烧出去的那一份，渲染腿与
+    烧录腿必须同口径，否则烧录腿永远复用不了渲染腿的布局 QA，而上限下的 review 级
+    问题要到烧录时才冒出来。没有上限或源短边不超过上限时原样返回源画幅。
+    """
+
+    config = get_workflow_config(job)
+    data = translation_source_media(job, config)
+    width, height = data.get("width"), data.get("height")
+    known = isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0
+    if config is not None and known:
+        width, height = effective_dimensions(width, height, config.max_resolution)
     return {
         "media_duration_ms": data.get("duration_ms"),
-        "video_width": data.get("width"),
-        "video_height": data.get("height"),
+        "video_width": width,
+        "video_height": height,
         "measure_layout": True,
         "render_options": AssStyleOptions(
             target_font=config.target_font if config else None,

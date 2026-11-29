@@ -23,6 +23,8 @@ from xvt.config import (
     DEFAULT_SEGMENTATION_PRESET,
     DEFAULT_TIMEOUT_SECONDS,
     DEFAULT_TRANSLATION_STYLE,
+    MAX_RESOLUTION_MAX,
+    MAX_RESOLUTION_MIN,
 )
 from xvt.doctor import run_doctor
 from xvt.errors import ExitCode, UserInputError, XvtError
@@ -86,6 +88,7 @@ from xvt.workflow import (
     relink_burned_output,
     relink_source_media,
     run_workflow,
+    set_max_resolution,
 )
 from xvt.workflow_config import (
     WorkflowConfig,
@@ -125,6 +128,10 @@ _ARG_HELP: dict[str, str] = {
     "subtitle_file": "Path to the existing translated subtitle file to import",
     "existing_video": "Path to the burned video to re-link to this job",
     "new_media": "New path of the source media after it was moved",
+    "max_resolution": (
+        "New cap on the short side of the burned video: an even integer between 144 and "
+        "4320, or `none` to remove the cap"
+    ),
     "--output": (
         "Output directory or output file; the exact meaning depends on the command. `run` "
         "and `batch` require it as the job output directory, `doctor` checks it for "
@@ -301,7 +308,7 @@ _CUE_HELP_MUST_MATCH_MANIFEST = (
 )
 
 
-_MAX_RESOLUTION_RANGE = (144, 4320)
+_MAX_RESOLUTION_RANGE = (MAX_RESOLUTION_MIN, MAX_RESOLUTION_MAX)
 
 
 def _max_resolution_type(value: str) -> int:
@@ -317,6 +324,14 @@ def _max_resolution_type(value: str) -> int:
             f"must be an even integer between {low} and {high}, got {number}"
         )
     return number
+
+
+def _max_resolution_or_none_type(value: str) -> int | None:
+    """`set-max-resolution` 的取值：与 `--max-resolution` 同一范围的偶数，或 `none`（清除）。"""
+
+    if value.strip().lower() == "none":
+        return None
+    return _max_resolution_type(value)
 
 
 def _help_with_job_fallback(key: str) -> str:
@@ -442,6 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--software", action="store_true", help=_ARG_HELP["--software"])
     run_parser.add_argument("--target-font", help=_ARG_HELP["--target-font"])
     run_parser.add_argument("--source-font", help=_ARG_HELP["--source-font"])
+    run_parser.add_argument(
+        "--max-resolution",
+        type=_max_resolution_type,
+        default=None,
+        help=_ARG_HELP["--max-resolution"],
+    )
     run_parser.add_argument("--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"])
     run_parser.add_argument(
         "--fail-on-waiting",
@@ -518,6 +539,12 @@ def build_parser() -> argparse.ArgumentParser:
     batch_parser.add_argument("--target-font", help=_ARG_HELP["--target-font"])
     batch_parser.add_argument("--source-font", help=_ARG_HELP["--source-font"])
     batch_parser.add_argument(
+        "--max-resolution",
+        type=_max_resolution_type,
+        default=None,
+        help=_ARG_HELP["--max-resolution"],
+    )
+    batch_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
     )
     batch_parser.add_argument(
@@ -575,6 +602,21 @@ def build_parser() -> argparse.ArgumentParser:
     relink_source_media_parser.add_argument("new_media", help=_ARG_HELP["new_media"])
     relink_source_media_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
+    )
+
+    set_max_resolution_parser = subparsers.add_parser(
+        "set-max-resolution",
+        help=(
+            "[advanced] Change the persisted output short-side cap of a burn job; "
+            "then run continue to reburn"
+        ),
+    )
+    set_max_resolution_parser.add_argument("job_file", help=_ARG_HELP["job_file"])
+    set_max_resolution_parser.add_argument(
+        "max_resolution",
+        metavar="N|none",
+        type=_max_resolution_or_none_type,
+        help=_ARG_HELP["max_resolution"],
     )
 
     resume_parser = subparsers.add_parser(
@@ -975,7 +1017,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-resolution",
         type=_max_resolution_type,
         default=None,
-        help=_ARG_HELP["--max-resolution"],
+        help=_help_with_job_fallback("--max-resolution"),
     )
     preview_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
@@ -1002,7 +1044,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-resolution",
         type=_max_resolution_type,
         default=None,
-        help=_ARG_HELP["--max-resolution"],
+        help=_help_with_job_fallback("--max-resolution"),
     )
     burn_parser.add_argument(
         "--events-jsonl", action="store_true", help=_ARG_HELP["--events-jsonl"]
@@ -1959,6 +2001,7 @@ def _cmd_run(arguments: argparse.Namespace) -> int:
             hardware_encoding=not arguments.software,
             target_font=arguments.target_font,
             source_font=arguments.source_font,
+            max_resolution=arguments.max_resolution,
         ),
         event_sink=event_sink,
     )
@@ -2001,6 +2044,7 @@ def _cmd_batch(arguments: argparse.Namespace) -> int:
             hardware_encoding=not arguments.software,
             target_font=arguments.target_font,
             source_font=arguments.source_font,
+            max_resolution=arguments.max_resolution,
         ),
         recursive=arguments.recursive,
         event_sink=event_sink,
@@ -2091,6 +2135,34 @@ def _cmd_relink_burned_output(arguments: argparse.Namespace) -> int:
         )
     else:
         _print_safe(f"已重新关联烧录成品: {path}")
+    return 0
+
+
+def _cmd_set_max_resolution(arguments: argparse.Namespace) -> int:
+    change = set_max_resolution(arguments.job_file, arguments.max_resolution)
+    width, height = change.output_dimensions
+    if not change.written:
+        # 未写入时持久化值原样保留；它不是 None 就必须说出来，否则 `none` 的 no-op 会被
+        # 读成「已清除」。它对当前源是否生效按成品画幅是否小于源画幅判定。
+        if change.max_resolution is None:
+            print(f"成品画幅不变（{width}×{height}），未写入")
+        elif change.output_dimensions == change.source_dimensions:
+            print(
+                f"当前持久化的上限 {change.max_resolution} 对当前源不生效，"
+                f"成品画幅不变（{width}×{height}），未写入"
+            )
+        else:
+            print(
+                f"当前持久化的上限 {change.max_resolution} 保持不变，"
+                f"成品画幅不变（{width}×{height}），未写入"
+            )
+        return 0
+    if change.max_resolution is None:
+        print(f"已清除成品画幅上限（成品画幅 {width}×{height}）")
+    else:
+        print(f"已设置成品短边上限: {change.max_resolution}（成品画幅 {width}×{height}）")
+    quoted_job_file = shlex.quote(str(arguments.job_file))
+    _print_safe(f"运行 xvt continue {quoted_job_file} 按新目标重烧")
     return 0
 
 
@@ -3003,6 +3075,7 @@ _COMMAND_DISPATCH: dict[str, Callable[[argparse.Namespace], int]] = {
     "verify": _cmd_verify,
     "relink-burned-output": _cmd_relink_burned_output,
     "relink-source-media": _cmd_relink_source_media,
+    "set-max-resolution": _cmd_set_max_resolution,
     "resume": _cmd_resume,
     "rebuild-source": _cmd_rebuild_source,
     "continue": _cmd_continue,
@@ -3044,6 +3117,7 @@ _JOB_MUTATING_COMMANDS = frozenset(
         "continue",
         "relink-burned-output",
         "relink-source-media",
+        "set-max-resolution",
         "resume",
         "rebuild-source",
         "translate",

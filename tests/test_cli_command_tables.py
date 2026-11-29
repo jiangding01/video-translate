@@ -70,13 +70,19 @@ TRANSLATION_SETTING_ARGS = frozenset(
 # 是需要人确认文案对不对的时刻。
 JOB_FALLBACK_REGISTRATION_COUNT = 10
 
-# `preview` 与 `burn` 省略这四项时沿用 Job 持久化的目标（媒体、编码、两条字体）。它们
-# 不能并进 TRANSLATION_SETTING_ARGS：`run` / `batch` 的 `--software` / `--target-font`
-# 创建新 Job，没有「已存设置」可回退，那两处不该带回退句。所以单列一组显式的
-# 「命令 x 参数」覆盖，8 个注册点。
+# `preview` 与 `burn` 省略这五项时沿用 Job 持久化的目标（媒体、编码、两条字体、成品画幅
+# 上限）。它们不能并进 TRANSLATION_SETTING_ARGS：`run` / `batch` 的 `--software` /
+# `--target-font` / `--max-resolution` 创建新 Job，没有「已存设置」可回退，那两处不该带
+# 回退句。所以单列一组显式的「命令 x 参数」覆盖，10 个注册点。
 ATOMIC_RENDER_COMMANDS = ("preview", "burn")
-ATOMIC_RENDER_SETTING_ARGS = ("--media", "--software", "--target-font", "--source-font")
-ATOMIC_RENDER_REGISTRATION_COUNT = 8
+ATOMIC_RENDER_SETTING_ARGS = (
+    "--media",
+    "--software",
+    "--target-font",
+    "--source-font",
+    "--max-resolution",
+)
+ATOMIC_RENDER_REGISTRATION_COUNT = 10
 
 
 def _arguments() -> list[tuple[str, str, argparse.Action]]:
@@ -235,7 +241,7 @@ class CliCommandTableTests(unittest.TestCase):
 
     def test_atomic_render_commands_claim_the_job_fallback(self) -> None:
         # 反向保护的第二组：`preview` / `burn` 省略媒体、编码、字体时真的沿用 Job 固化值，
-        # help 必须这么说；只钉 TRANSLATION_SETTING_ARGS 的话，删掉这 8 个后缀照样全绿。
+        # help 必须这么说；只钉 TRANSLATION_SETTING_ARGS 的话，删掉这 10 个后缀照样全绿。
         checked = 0
         for command, key, action in _arguments():
             if command not in ATOMIC_RENDER_COMMANDS or key not in ATOMIC_RENDER_SETTING_ARGS:
