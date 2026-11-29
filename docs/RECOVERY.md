@@ -335,6 +335,20 @@
 
 **为什么只删源视频文件不够**：远程 Job 的烧录指纹用的是 `source_video` 的**登记** checksum，不是磁盘上的文件。只删文件而指纹仍匹配，Job 不会被判需要重烧；必须让指纹因上限变化而失效，或把成品一并删掉。烧录补下载**只用持久化的上限**，不用原子命令的显式值，否则补下载的低清源会被登记成持久的 `source_video`。
 
+## 下载到无声视频（E16）：`source_audio_missing`
+
+远程直接下载（无 Cookie / 非 YouTube）完成后，XVT 用 ffprobe 核对音轨：**没有音轨、而 yt-dlp 的格式清单里确有音频格式**（`download._has_audio_format` 的四条判据，第一条与 yt-dlp 判 `ba` 的谓词同口径、能识别 HLS 音频组）时，删掉本次下载的文件并抛 `SourceAudioMissingError`（退出码 3，文案以 `[source-audio-missing]` 开头）。远程视频本身无声、或预检失败无从判断时**不拦**。
+
+失败会记在**两个入口**之一的 stage 上：转写阶段下载记 `ACQUIRE`，烧录补下载记 `RENDER`。判定是 `pipeline.common.source_audio_missing_failure`（唯一的只读谓词）：任意 stage 为 FAILED 且 `error` 带标记即命中。命中时：
+
+- `status` 归 `manual_fix`，不给任何命令；
+- `continue` 在**任何下载之前**就以退出码 3 拒绝；
+- `batch-continue` 不推进该条目，标为 failed（与其他 `manual_fix` 同口径）。
+
+**不能「重试」**：同一份格式清单、同一版 yt-dlp，结果是确定的，推荐 `retryable` + `continue` 只会让它再白下一遍视频后原地失败。远程 Job 也不能改指本地媒体（`relink-source-media` 不支持远程 Job），出口只有：手动下载带音轨的视频，用本地文件新建 `run`（已有字幕加 `--subtitles`）。升级 yt-dlp 之后仍需新建 Job。
+
+**已知残留**：① 原子 `xvt burn` 在远程 Job 上补下载遇到 E16 后，再跑一次仍会重下一遍、下完才报同样的错；② `status` 里排在插入点之前的少数分支（await、`repair_polish_draft` 可重建、qa_blocked 系列），在标记残留且 Job 处于别的状态时仍可能推荐 `continue`，`continue` 会立即拒绝兜底（只能靠手工破坏才走得到）；③ 预检失败时不拦；④ 探测到 E16 形状时只对这一次下载追加 `--audio-multistreams` 的修法 (c) 待决策；⑤ 转写入口的可读报错属 PR-b。
+
 ## 源媒体搬家后的路径重指
 
 `xvt relink-source-media JOB NEW_MEDIA_PATH`（advanced）是把持久化的烧录源媒体路径指到新位置的唯一入口。

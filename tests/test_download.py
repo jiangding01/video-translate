@@ -742,5 +742,196 @@ class DirectDownloadSpacePrecheckTest(unittest.TestCase):
         self.assertEqual(download[download.index("-S") + 1], "lang,res:1080")
 
 
+# E16 的格式形状。键缺省的写法照 yt-dlp ``--dump-single-json`` 的真实输出：值为 None 的键
+# 会被 ``sanitize_info`` 去掉，所以「缺 acodec」就是这个 dict 里没有 ``acodec``。
+_E16_VIDEO = {"format_id": "hls-1080", "ext": "mp4", "vcodec": "avc1.640028", "width": 1920}
+# yt-dlp 为 HLS ``EXT-X-MEDIA TYPE=AUDIO`` 生成的格式：只有 ``vcodec: 'none'``，没有
+# ``acodec`` / ``abr`` / ``asr``，``ext`` 取调用方传入的 ``mp4``（extractor/common.py）。
+_HLS_AUDIO_GROUP = {"format_id": "hls-audio-en", "ext": "mp4", "vcodec": "none"}
+_REAL_AUDIO = {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2"}
+# DASH Representation 两侧都缺 codecs：``parse_codecs('')`` 返回空 dict，两个键都没有。
+_DASH_AUDIO_WITHOUT_CODECS = {"format_id": "dash-a1", "ext": "m4a", "abr": 128}
+_STORYBOARD = {"format_id": "sb0", "ext": "mhtml", "vcodec": "none", "acodec": "none"}
+_VIDEO_ONLY_MP4 = {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none"}
+_PROGRESSIVE = {"format_id": "18", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2"}
+
+
+def _ffprobe_stdout(*, has_audio: bool) -> str:
+    streams = [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}]
+    if has_audio:
+        streams.append({"codec_type": "audio", "codec_name": "aac"})
+    return json.dumps(
+        {"format": {"duration": "2", "size": "5", "format_name": "mp4"}, "streams": streams}
+    )
+
+
+class HasAudioFormatTest(unittest.TestCase):
+    """``_has_audio_format`` 的四条判据：正例逐条命中，纯视频形状一律不误判。"""
+
+    def test_shapes(self) -> None:
+        has_audio_format = download_module._has_audio_format
+        cases = {
+            # 第一条判据（yt-dlp 的 ``ba`` 谓词）是 HLS 音频组唯一能命中的那条。
+            "hls_audio_group": ([_HLS_AUDIO_GROUP], True),
+            "real_audio": ([_REAL_AUDIO], True),
+            "dash_audio_without_codecs": ([_DASH_AUDIO_WITHOUT_CODECS], True),
+            "progressive_with_audio": ([_PROGRESSIVE], True),
+            "audio_extension_only": ([{"format_id": "a", "ext": "opus"}], True),
+            "asr_only": ([{"format_id": "a", "ext": "mp4", "vcodec": "h264", "asr": 44100}], True),
+            "e16_video_only": ([_E16_VIDEO], False),
+            "storyboard": ([_STORYBOARD], False),
+            "video_only_mp4": ([_VIDEO_ONLY_MP4], False),
+            "zero_or_bool_bitrate": ([{"ext": "mp4", "abr": 0, "asr": True}], False),
+            "non_dict_entries": (["hls-audio", None, 3], False),
+            "empty": ([], False),
+            "e16_shape": ([_E16_VIDEO, _HLS_AUDIO_GROUP, _STORYBOARD], True),
+        }
+        for name, (formats, expected) in cases.items():
+            with self.subTest(name=name):
+                self.assertIs(has_audio_format(formats), expected)
+
+    def test_probe_judges_the_full_format_list_not_the_requested_one(self) -> None:
+        """E16 的要害：yt-dlp 选中的那组里没有音频，而全量清单里有。"""
+
+        stdout = json.dumps(
+            {
+                "format_id": "hls-1080",
+                "formats": [_STORYBOARD, _HLS_AUDIO_GROUP, _E16_VIDEO],
+                "requested_formats": [_E16_VIDEO],
+            }
+        )
+
+        def probe(stdout_text):
+            return download_module._probe_download_size(
+                "https://example.com/video",
+                "bv*+ba/b",
+                cookies=None,
+                proxy=None,
+                anonymous=False,
+                runner=lambda args, **_kwargs: CommandResult(tuple(args), 0, stdout_text, ""),
+            )
+
+        self.assertIs(probe(stdout).audio_available, True)
+        silent = json.dumps({"formats": [_E16_VIDEO, _STORYBOARD]})
+        self.assertIs(probe(silent).audio_available, False)
+        # 拿不到格式清单就是「不知道」，不是「没有」。
+        for unknown in ("{}", "not json", json.dumps({"formats": "x"}), "[]"):
+            with self.subTest(stdout=unknown):
+                self.assertIsNone(probe(unknown).audio_available)
+
+
+class SilentDirectDownloadGateTest(unittest.TestCase):
+    """E16：直接下载路径下，格式清单有音频而下到的文件没有音轨时 fail closed。"""
+
+    def _run(self, *, probe_stdout, has_audio, probe_error=None):
+        """返回 (命令列表, 下载文件路径, 下载结果或异常)。"""
+
+        calls = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        downloaded = root / "source.mp4"
+
+        def runner(args, **kwargs):
+            calls.append(list(args))
+            if args[0] == "ffprobe":
+                return CommandResult(tuple(args), 0, _ffprobe_stdout(has_audio=has_audio), "")
+            if "--dump-single-json" in args:
+                if probe_error is not None:
+                    raise probe_error
+                return CommandResult(tuple(args), 0, probe_stdout, "")
+            downloaded.write_bytes(b"video")
+            return CommandResult(tuple(args), 0, f"{downloaded}\n", "")
+
+        try:
+            outcome = download_remote_media("https://example.com/video", root, runner=runner)
+        except Exception as error:  # noqa: BLE001 - 用例自己断言类型
+            outcome = error
+        return calls, downloaded, outcome
+
+    _E16_PROBE = json.dumps(
+        {"format_id": "hls-1080", "formats": [_HLS_AUDIO_GROUP, _E16_VIDEO, _STORYBOARD]}
+    )
+
+    def test_silent_download_with_audio_formats_is_rejected_and_deleted(self) -> None:
+        """红先：旧代码直接返回无声文件的路径。"""
+
+        calls, downloaded, outcome = self._run(probe_stdout=self._E16_PROBE, has_audio=False)
+
+        self.assertIsInstance(outcome, DependencyError)
+        self.assertEqual(outcome.exit_code, 3)
+        self.assertEqual(outcome.category, "source_audio_missing")
+        self.assertTrue(str(outcome).startswith("[source-audio-missing]"))
+        self.assertIn("没有音轨", str(outcome))
+        self.assertIn("丢弃了音轨", str(outcome))
+        self.assertIn("--subtitles", str(outcome))
+        self.assertFalse(downloaded.exists())
+        # ffprobe 走的是同一个 runner（测试桩接得到）。
+        self.assertEqual(calls[-1][0], "ffprobe")
+        self.assertEqual(calls[-1][-1], str(downloaded.resolve()))
+
+    def test_delete_failure_still_raises_and_names_the_leftover(self) -> None:
+        with patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            _calls, downloaded, outcome = self._run(probe_stdout=self._E16_PROBE, has_audio=False)
+
+        self.assertIsInstance(outcome, DependencyError)
+        self.assertEqual(outcome.category, "source_audio_missing")
+        self.assertIn(str(downloaded.resolve()), str(outcome))
+        self.assertTrue(downloaded.exists())
+
+    def test_download_with_audio_passes(self) -> None:
+        calls, downloaded, outcome = self._run(probe_stdout=self._E16_PROBE, has_audio=True)
+
+        self.assertEqual(outcome, downloaded.resolve())
+        self.assertTrue(downloaded.exists())
+        self.assertEqual(calls[-1][0], "ffprobe")
+
+    def test_site_without_audio_formats_is_not_gated(self) -> None:
+        """负向控制：站点真的没有音频（无声片段 + 平台字幕 + 烧录是合法输入）。"""
+
+        probe = json.dumps({"format_id": "137", "formats": [_VIDEO_ONLY_MP4, _STORYBOARD]})
+        calls, downloaded, outcome = self._run(probe_stdout=probe, has_audio=False)
+
+        self.assertEqual(outcome, downloaded.resolve())
+        self.assertTrue(downloaded.exists())
+        self.assertNotIn("ffprobe", [command[0] for command in calls])
+
+    def test_unknown_audio_availability_is_not_gated(self) -> None:
+        """负向控制：预检失败、输出无效或缺格式清单时无从判断，不拦、也不多探一次。"""
+
+        for name, kwargs in (
+            (
+                "probe_failed",
+                {
+                    "probe_stdout": "",
+                    "probe_error": CommandError(CommandResult((), 1, "", "ERROR: x")),
+                },
+            ),
+            ("unparsable", {"probe_stdout": "not json"}),
+            ("no_formats", {"probe_stdout": json.dumps({"format_id": "18"})}),
+        ):
+            with self.subTest(name=name):
+                calls, downloaded, outcome = self._run(has_audio=False, **kwargs)
+                self.assertEqual(outcome, downloaded.resolve())
+                self.assertNotIn("ffprobe", [command[0] for command in calls])
+
+    def test_audio_only_download_is_not_gated(self) -> None:
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloaded = root / "source.m4a"
+
+            def runner(args, **kwargs):
+                calls.append(list(args))
+                downloaded.write_bytes(b"audio")
+                return CommandResult(tuple(args), 0, f"{downloaded}\n", "")
+
+            result = download_remote_media(
+                "https://example.com/video", root, audio_only=True, runner=runner
+            )
+            self.assertEqual(result, downloaded.resolve())
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

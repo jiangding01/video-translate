@@ -4300,6 +4300,22 @@ class WorkflowReusesPipelineHelpersTest(unittest.TestCase):
             xvt.pipeline.common.translation_source_media,
         )
 
+    def test_source_audio_missing_predicate_is_the_pipeline_implementation(self) -> None:
+        """E16：`continue` 的提前拒绝与 `status` 的 manual_fix 必须读同一份谓词。
+
+        两边各判一遍，标记或 stage 范围只改一边时，`status` 会推荐一条 `continue`
+        而 `continue` 原地拒绝（或反过来让 `continue` 白下一遍视频），两边都绿。
+        """
+
+        self.assertIs(
+            xvt.workflow.source_audio_missing_failure,
+            xvt.pipeline.common.source_audio_missing_failure,
+        )
+        self.assertIs(
+            xvt.pipeline.source_audio_missing_failure,
+            xvt.pipeline.common.source_audio_missing_failure,
+        )
+
     def test_batch_error_category_helper_is_the_pipeline_implementation(self) -> None:
         """`batch.py` 曾有第四份同样的副本，一并钉住。
 
