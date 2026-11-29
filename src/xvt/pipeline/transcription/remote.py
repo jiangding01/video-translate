@@ -130,7 +130,7 @@ def _process_acquired_media(
             current_stage = StageName.NORMALIZE_AUDIO
             set_stage(job, current_stage, StageStatus.RUNNING, event_sink)
             audio_path = artifacts_directory / "audio.wav"
-            _normalize_audio(job, source, audio_path, event_sink)
+            _normalize_audio(job, source, audio_path, event_sink, media_info=media_info)
             set_stage(job, current_stage, StageStatus.SUCCEEDED, event_sink)
 
             current_stage = StageName.TRANSCRIBE

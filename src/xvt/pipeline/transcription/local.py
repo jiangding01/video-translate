@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from xvt.align import align_source_cues
+from xvt.errors import UserInputError
 from xvt.events import EventSink, EventType, create_event, job_event_fields
 from xvt.job_store import create_job, get_job_directory, get_job_file, save_job
-from xvt.media import probe_media
+from xvt.media import MediaInfo, probe_media
 from xvt.models import Cue, Job, StageName, StageStatus, Transcript, Word
 from xvt.pipeline.common import add_artifact, error_category, set_stage, write_json
 from xvt.pipeline.transcription.shared import (
@@ -50,18 +51,69 @@ from xvt.transcribe import transcribe_audio
 from xvt.workflow_config import get_workflow_config
 
 
+def _reject_silent_source(job: Job, source: Path | str, media_info: MediaInfo | None) -> None:
+    """源媒体确定没有音轨时，在调用 ffmpeg 之前以 ``UserInputError`` 报出根因与出口（E16）。
+
+    只有手里的 ``media_info`` **确实是对这份 ``source`` 的 ffprobe 探测**时才进入判定：
+    路径同源，且不是 ``media_info_from_remote_metadata`` 合成的那份（``format_name="remote"``，
+    ``has_audio`` 恒为假）。不需要下载视频的远程 Job 之后若由原子 ``burn`` 补下了
+    ``source_video``，``media.json`` 不会刷新，不加这道同源条件就会对一个有音轨的源误报。
+    不满足同源条件时不额外探测，照旧交给 ffmpeg。
+
+    同源且记着无音轨时，拒绝之前**现场再探测一次**：``resume`` / ``continue`` 拿的是读回的
+    旧 ``media.json``，用户可能已在同一路径换上带音轨的文件。复核有音轨就照常规范化；
+    复核本身失败（ffprobe 报错、文件读不到）时说明不了「没有音轨」，不拦，交给 ffmpeg，
+    即回到加判定之前的行为——真无声的话 ffmpeg 照样失败。``CommandCancelled`` 是
+    ``BaseException``，不在捕获范围内，取消照常传出。复核只读，不刷新 ``media.json``。
+
+    出口按用户有没有提供源字幕分两种。判据是 ``job.config["subtitles"]``：它只在创建 Job 时
+    由 ``--subtitles`` 写入、此后不改；``input_subtitles`` artifact 不行，平台下载的字幕
+    同样登记成它，而那时走到这里的原因可能是自动的源选择，并非用户传了什么选项。
+    用户提供了源字幕却仍要规范化，只可能是显式要求了用音频建时间轴（对齐、强制 ASR
+    或 ``rebuild-source --strategy asr``），此时「请提供 --subtitles」是错的出口。
+    """
+
+    if (
+        media_info is None
+        or media_info.path != str(source)
+        or media_info.format_name == "remote"
+        or media_info.has_audio
+    ):
+        return
+    try:
+        rechecked = probe_media(source)
+    except (OSError, RuntimeError, ValueError):
+        return
+    if rechecked.has_audio:
+        return
+    reason = f"源媒体没有音轨，无法转写：{source}；"
+    if job.config.get("subtitles"):
+        raise UserInputError(
+            reason + "当前请求需要用音频对齐或重建时间轴（--align-subtitles / "
+            "--source-strategy asr / rebuild-source --strategy asr），无音轨时无法进行；"
+            "请去掉这些选项，保留源字幕原时间轴。"
+        )
+    raise UserInputError(reason + "如果已有字幕，请新建 Job 并提供源字幕（--subtitles）。")
+
+
 def _normalize_audio(
     job: Job,
     source: Path | str,
     audio_path: Path,
     event_sink: EventSink | None,
+    *,
+    media_info: MediaInfo | None,
 ) -> None:
     """把源媒体转成 16 kHz 单声道 PCM WAV 并登记 normalized_audio artifact。
 
     NORMALIZE_AUDIO 的 stage 迁移与 checkpoint 复用判断都留在调用方：
     两个调用点的失败归属分别挂在 StageName.NORMALIZE_AUDIO 与局部 current_stage 上，
     把 set_stage 挪进来会改变异常路径的 stage 归属。
+
+    ``media_info`` 是调用方手里已有的探测结果，刻意没有默认值（漏传直接 ``TypeError``）。
+    无音轨的提前拒绝（E16）见 ``_reject_silent_source``。
     """
+    _reject_silent_source(job, source, media_info)
     run_command(
         [
             "ffmpeg",
@@ -162,7 +214,7 @@ def _normalize_audio_and_transcribe(
     if audio_path is None:
         set_stage(job, StageName.NORMALIZE_AUDIO, StageStatus.RUNNING, event_sink)
         audio_path = artifacts_directory / "audio.wav"
-        _normalize_audio(job, source, audio_path, event_sink)
+        _normalize_audio(job, source, audio_path, event_sink, media_info=media_info)
         set_stage(job, StageName.NORMALIZE_AUDIO, StageStatus.SUCCEEDED, event_sink)
     else:
         _confirm_reused_stage(job, StageName.NORMALIZE_AUDIO, event_sink)

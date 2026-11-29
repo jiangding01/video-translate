@@ -63,6 +63,11 @@
 
 调用方手里没有探测结果，或结果不是对这份 `source` 的探测时，**不额外探测**，保持现状。原因见第一轮审查 S1：不需要下载视频的远程 Job，`media.json` 是由 `media_info_from_remote_metadata` 合成的（`pipeline/common.py:134-147`），`has_audio=False`、`format_name="remote"`。如果这个 Job 之后由原子 `burn` 补下载了 `source_video`，`media.json` 不会刷新；若不加上面的同源条件，`resume` 会对一个其实有音轨的源误报「没有音轨」。`_normalize_audio` 只有两个调用方（`local.py:165` 经 `_normalize_audio_and_transcribe` 进入，以及 `remote.py:133` 的 legacy 路径），两者都持有 media_info（审查读码确认）。这一条覆盖「本地无声视频 + 需要转写」的情形，与第 2 条互补。
 
+**设计调整（PR-b 的 /check 第一轮，MEDIUM-1 / MEDIUM-2）**：
+
+- **拒绝前现场复核（MEDIUM-2）**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件。同源且记着无音轨时，拒绝前 `probe_media(source)` 再探测一次，有音轨就放行；复核本身失败（`OSError` / `RuntimeError` / `ValueError`）不拦，交给 ffmpeg。不刷新 `media.json`。
+- **两种文案（MEDIUM-1）**：判据是 `job.config["subtitles"]`（只在创建时由 `--subtitles` 写入；不用 `input_subtitles` artifact，平台字幕也登记成它）。没给源字幕：提示新建 Job 并加 `--subtitles`；给了却仍要规范化，只可能是显式要求用音频对齐或重建时间轴，此时提示去掉 `--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`，保留源字幕原时间轴，而不是「请提供 --subtitles」。
+
 ## 不改的东西
 
 - 选择器与排序参数（调研已证明改选择器无效或有害）。
@@ -149,3 +154,10 @@ uv run --no-sync xvt --help
 - X1 形状实测：两种选择器带 1080 上限都选 `dash-1080+dash-audio`。
 - 已知残留：原子 `burn` 补下载遇 E16 后再跑仍会重下一遍；`status` 插入点之前的少数分支仍可能推荐 `continue`（`continue` 会拒绝兜底）；预检失败时不拦；修法 (c) 待决策；PR-b（转写入口可读报错）未做。
 - 全量测试数见 HANDOFF「当前快照」（1362 个测试、537 个子测试通过）。
+
+## PR-b 实施记录
+
+- 改动：`pipeline/transcription/local.py` 新增 `_reject_silent_source`，`_normalize_audio` 在调用 ffmpeg 之前调用它；新增 keyword-only 参数 `media_info`（无默认值），两个调用方（`_normalize_audio_and_transcribe`、legacy `remote._process_acquired_media`）显式传入。同源且复核仍无音轨才抛 `UserInputError`（退出码 2）；失败归属 `NORMALIZE_AUDIO`、`error_category=invalid_input`，本地 Job 的 `status` 归 `unrecoverable`。
+- 审查：两轮 `/check`，第一轮 MEDIUM-1（两种文案）、MEDIUM-2（现场复核）已修，第二轮 no issues found。
+- 变异验证：实现者 9 个、审查者 5 个，全部被杀。`tests/test_pipeline_transcription.py` 新增 11 个用例。
+- 已知残留（待决策）：① 远程 Job 下到无声媒体而下载闸门没拦时，`status` 仍给 `retryable` + `continue`（`recovery.py:893-902`），必然再失败，且与文案「新建 Job」字面矛盾（既有问题）；② 本地带用户字幕的 Job 跑 `rebuild-source --strategy asr` 遇无声源时，`status` 再推荐 `rebuild-source`（`recovery.py:825-834`），文案「去掉选项」无法执行（既有问题）；③ 本地无声失败时 `status` 原因文案不点出「没有音轨」；④ `run --source-strategy asr` 不带 `--subtitles` 时文案只提示补 `--subtitles`，保留 asr 会再撞第二种文案。PR-a 的残留照旧。
