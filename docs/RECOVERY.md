@@ -174,7 +174,17 @@
 
 **用户可见的行为变化**：API 模式会接着付费重译；Agent 模式停在 `awaiting_input`；做过人工修订的 Job，修订随旧源 cue 一起失效（有 `artifact_invalidated` 留痕）。源 QA 不放行而提前返回时，`source_srt` 等留空，下一次 `continue` 重跑转写腿，这是 fail closed。
 
-**已知残留**（见 [2026-11-28 发现清单](REVIEW_FINDINGS_2026_11_28.md)）：T6——已经被修复前的 bug 弄坏的在途 Job（源 cue 已换新、译文仍是旧时间轴）登记值与文件一致，这条入口发现不了，要在 `status` 里加只读的 `source_cues_checksum` 交叉核对；T7——「失效前先等人工确认」另立，需要转写入口、`recovery`、批处理共用只读谓词。方案见 [源 cue 重新生成失效方案](SOURCE_CUES_REGEN_INVALIDATION_PLAN.md)。
+**源侧修订在重新生成前的守卫（T7，[方案](SOURCE_REVISION_REGEN_GUARD_PLAN.md)）**：源文修订（`source_review_revision`）或重分段（`translation_resegmentation`）仍有效时，源 cue 丢失后的重新生成**必然**回退它们（登记的是修订后的版本，重新生成只能得到基线），再拿回退后的文本付费重译。所以重新生成之前先过唯一只读谓词 `pipeline.common.source_revisions_at_risk(job)`：`source_cues` 有登记但无效，且 `source_review_revision` 有效并且其 `reviewed_source_cues_checksum` 等于登记 checksum、或 `translation_resegmentation` 有效（重分段记录不带 checksum，靠「凡改写 `source_cues` 的路径都会摘掉或替换它」的不变量判定）时，返回原因文案，否则返回 `None`。`translation_review_revision` **不是**触发条件（常见情形下重新生成逐字节相同，它不会丢；作触发条件会误拦），命中时原因文案点名它也会随之失效。文案写明会回退的修订、重新生成后还会失效的东西（重译代价只在有目标语言时写，重新烧录只在 `workflow.burn` 为真时写），并把「把备份放回登记路径」排在第一。谓词只给原因、不给命令，只读。
+
+三侧消费同一份谓词：
+
+- `continue`：`continue_workflow` 的 `try` 内、E16 闸门之后、取 `source_cues` 之前命中，即以 `UserInputError`（退出码 2）拒绝，发 `WORKFLOW_FAILED`，Job 不改。唯一例外是 `--acknowledge-subtitle-review` / `--acknowledge-translation-review`：CLI 在进入 `continue_workflow` 之前先写确认记录（既有顺序，确认记录绑定 `source_cues_checksum`，源 cue 一换即失效，不会越过人工判断）。
+- `resume`：`resume_job` 开头命中即拒绝。`rebuild-source` 不设守卫：它在调用 `resume_job` 之前已摘掉 `source_cues` 登记，谓词天然为假。
+- `status`：`_build_recovery_plan` 的 `source_cues is None` 块**块首**（早于 `source_rebuild_requested` 等全部既有分支）命中即归 `manual_fix`；分支内先判 E16，与 `continue` 的判定顺序一致；`primary_command` 是 `xvt drop-source-revisions JOB`。`batch-continue` 零改动（`manual_fix` 不推进、标 failed）。
+
+两条出口：**放回备份**（唯一不丢任何东西，需要重新生成的输入不全时是唯一走得通的）；或**确认丢弃**——`xvt drop-source-revisions JOB`（advanced）：谓词未命中以退出码 2 拒绝；命中时只摘 `source_review_revision` 与 `translation_resegmentation` 的登记（同 kind 多条一并摘），不删文件，不碰 `source_cues` 登记、下游、stage、config 与 `source_strategy`，一次 `save_job`，每项一条 `artifact_invalidated`，不新增事件类型，持有 Job 执行锁。之后 `continue`（workflow Job）/ `resume`（原子 Job）按上面 T1 的既有逻辑重新生成并失效下游，失效语义仍只有 T1 一份实现；所需输入不全时会失败，只能从备份恢复。**放回备份要在放弃之前**：源文修订放弃后再放回，源选择会被重新登记成 `asr` / `subtitles`；重分段放弃后再放回，选择不变，只丢那份重分段报告记录。
+
+**已知残留**（见 [2026-11-28 发现清单](REVIEW_FINDINGS_2026_11_28.md)）：T6——已经被修复前的 bug 弄坏的在途 Job（源 cue 已换新、译文仍是旧时间轴）登记值与文件一致，这条入口发现不了，要在 `status` 里加只读的 `source_cues_checksum` 交叉核对。T7 已修，仍留下：① 修订文件与修订记录一起丢失（例如按 `source-review*` 通配删除）时谓词不命中，`continue` 静默重新生成；② `continue` 失败时长原因文案在「任务失败」与「恢复建议」各打印一次（既有渲染方式）；③ 原子 Job 上 E16 与 T7 同时成立时 `status` 给 E16、`resume` 推荐放弃命令（极难到达）；④ 只有 `translation_review_revision`、而重新生成需重跑 ASR 或重下平台字幕时，它仍静默失效（有 `artifact_invalidated` 留痕）。方案另登记：`status` 「可续跑」近似、`source_rebuild_requested` 永不清除、自动重放未做。
 
 ### 已存译文套不回重建后的源时间轴
 

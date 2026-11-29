@@ -16,6 +16,7 @@ import xvt.pipeline.common
 import xvt.pipeline.semantic
 import xvt.pipeline.semantic_state
 import xvt.pipeline.transcription
+import xvt.pipeline.transcription.resume
 import xvt.pipeline.translation
 import xvt.recovery
 import xvt.workflow
@@ -34,6 +35,7 @@ from xvt.pipeline import (
     apply_subtitle_translation,
     burn_translated_job,
     cue_retranslation_waiting,
+    drop_source_revisions,
     prepare_agent_semantic_review,
     prepare_agent_translation,
     prepare_source_review,
@@ -3918,6 +3920,13 @@ class SourceCuesRegenerationInvalidationTest(unittest.TestCase):
             self.assertEqual(second.status, "awaiting_input")
 
     def test_regeneration_invalidates_source_review_revision(self) -> None:
+        """T7 之后的形状：源侧修订仍有效时 continue 先拒绝，用户显式放弃后再重新生成。
+
+        放弃命令只摘修订记录，重新生成时的下游失效仍由 T1 的 ``register_source_cues``
+        负责，所以这里断言的是针对修订版的 Agent 批次随重新生成一并失效。
+        """
+
+        drop_events: list[Event] = []
         events: list[Event] = []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3927,15 +3936,26 @@ class SourceCuesRegenerationInvalidationTest(unittest.TestCase):
             payload["items"][0]["text"] = "Hello there."
             template.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             apply_source_review_fixes(job_file, template)
+            self.assertEqual(continue_workflow(job_file).status, "awaiting_input")
+            batches = valid_artifact_path(load_job(job_file), "translation_batches")
+            assert batches is not None
+            self.assertIn("Hello there.", batches.read_text(encoding="utf-8"))
             self.assertIsNotNone(valid_artifact_path(load_job(job_file), "source_review_revision"))
             self._unlink(job_file, "source_cues", "word_transcript")
 
+            drop_source_revisions(job_file, event_sink=drop_events.append)
+            self.assertIn("source_review_revision", self._invalidated_kinds(drop_events))
             with self._asr(root / "input.mp4", MagicMock(return_value=_REGENERATED_TRANSCRIPT)):
-                continue_workflow(job_file, event_sink=events.append)
+                result = continue_workflow(job_file, event_sink=events.append)
 
             job = load_job(job_file)
             self.assertFalse(self._registered(job, "source_review_revision"))
-            self.assertIn("source_review_revision", self._invalidated_kinds(events))
+            self.assertIn("translation_batches", self._invalidated_kinds(events))
+            self.assertEqual(result.status, "awaiting_input")
+            batches = valid_artifact_path(job, "translation_batches")
+            assert batches is not None
+            self.assertIn("Goodbye.", batches.read_text(encoding="utf-8"))
+            self.assertNotIn("Hello there.", batches.read_text(encoding="utf-8"))
 
     def test_read_back_source_cues_are_not_treated_as_regenerated(self) -> None:
         """``resume.py`` 的读回再写入口（``source_cues`` 有效、只缺 ``source_srt``）不失效。
@@ -3976,9 +3996,12 @@ class SourceCuesRegenerationInvalidationTest(unittest.TestCase):
         """``resume.py`` 纯字幕 Job 的重新生成入口：源 cue 失效后从 ``input_subtitles`` 重新解析。
 
         做过源文修订的 Job 丢了 ``source-cues.json``，重新解析出的是修订前的原文，与登记
-        的修订版 checksum 不同：修订记录与针对修订版的 Agent 批次都必须随之失效。
+        的修订版 checksum 不同：针对修订版的 Agent 批次必须随之失效。T7 之后 continue 会先
+        拒绝，用户显式放弃修订记录后才重新解析；修订记录此时已不在登记里，所以区分
+        ``regenerated=True / False`` 的是 ``translation_batches`` 的失效与新批次的文本。
         """
 
+        drop_events: list[Event] = []
         events: list[Event] = []
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -4001,11 +4024,12 @@ class SourceCuesRegenerationInvalidationTest(unittest.TestCase):
             self.assertIsNotNone(valid_artifact_path(job, "source_review_revision"))
             self._unlink(job_file, "source_cues")
 
+            drop_source_revisions(job_file, event_sink=drop_events.append)
+            self.assertIn("source_review_revision", self._invalidated_kinds(drop_events))
             result = continue_workflow(job_file, event_sink=events.append)
 
             job = load_job(job_file)
             invalidated = self._invalidated_kinds(events)
-            self.assertIn("source_review_revision", invalidated)
             self.assertIn("translation_batches", invalidated)
             self.assertFalse(self._registered(job, "source_review_revision"))
             self.assertEqual(result.status, "awaiting_input")
@@ -4314,6 +4338,26 @@ class WorkflowReusesPipelineHelpersTest(unittest.TestCase):
         self.assertIs(
             xvt.pipeline.source_audio_missing_failure,
             xvt.pipeline.common.source_audio_missing_failure,
+        )
+
+    def test_source_revisions_at_risk_predicate_is_the_pipeline_implementation(self) -> None:
+        """T7：`continue` 的提前拒绝、`resume` 的拒绝与 `status` 的 manual_fix 读同一份谓词。
+
+        各判一遍时，判据只改一边就会让 `status` 推荐一条被拒的 `continue`，或让
+        `continue` 静默回退源侧修订，两边都绿。
+        """
+
+        self.assertIs(
+            xvt.workflow.source_revisions_at_risk,
+            xvt.pipeline.common.source_revisions_at_risk,
+        )
+        self.assertIs(
+            xvt.pipeline.source_revisions_at_risk,
+            xvt.pipeline.common.source_revisions_at_risk,
+        )
+        self.assertIs(
+            xvt.pipeline.transcription.resume.source_revisions_at_risk,
+            xvt.pipeline.common.source_revisions_at_risk,
         )
 
     def test_batch_error_category_helper_is_the_pipeline_implementation(self) -> None:

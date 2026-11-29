@@ -4,7 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **新命令 `xvt drop-source-revisions JOB`（advanced）：显式放弃源侧修订。** 源 cue 丢失而源文修订或重分段仍有效时，它是「确认丢弃」的唯一入口：只摘 `source_review_revision` 与 `translation_resegmentation` 的登记（不删文件、不碰 `source_cues` 登记、下游、stage 与 config），每项发一条 `artifact_invalidated`，不新增事件类型。之后 `continue` / `resume` 按既有逻辑重新生成。详见 [源侧修订守卫方案](docs/SOURCE_REVISION_REGEN_GUARD_PLAN.md)。
+
 ### Fixed
+
+- **源文修订或重分段仍有效时，源 cue 丢失后 `continue` / `resume` 不再静默回退修订并重译。** 此前重新生成只能得到修订前的基线，修订连同译文与全部下游被静默失效，再付费重译。现在重新生成之前先以退出码 2 拒绝（Job 不改），文案写明会丢什么并首选「把备份放回登记路径」；`status` 归 `manual_fix`，首选命令为 `xvt drop-source-revisions`；`batch-continue` 随 `manual_fix` 标 failed。守卫由唯一只读谓词 `source_revisions_at_risk` 提供，`rebuild-source` 不受影响。残留：修订文件与记录一起丢失、或只有译文人工修订时仍静默重新生成。
 
 - **本地无声视频需要转写时，给出可读报错与出口，而不是一段 ffmpeg stderr。** 转写入口（规范化音频之前）发现源媒体没有音轨，就以退出码 2 失败并说明根因，不再调用 ffmpeg；拒绝之前会现场重新探测一次，所以你在同一路径换上带音轨的文件后 `resume` / `continue` 不会被旧的探测结果误拦。出口按是否提供过源字幕分两种：没提供，新建 Job 并加 `--subtitles`；已提供却要求用音频对齐或重建时间轴（`--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`），去掉这些选项、保留源字幕原时间轴。`status` 对这类本地 Job 归为不可恢复、不推荐命令。**已知残留**：远程 Job 下到无声媒体而下载闸门没拦时，`status` 仍给 `retryable` + `continue`；带源字幕的本地 Job 改用 `rebuild-source --strategy asr` 遇无声源时 `status` 仍推荐该命令；`status` 的原因文案不点出「没有音轨」。
 

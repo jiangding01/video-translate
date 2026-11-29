@@ -38,7 +38,12 @@ from xvt.translate import (
     map_subtitle_translations,
     translation_policy_from_dict,
 )
-from xvt.workflow_config import WorkflowConfig, clear_burn_fingerprint, get_workflow_config
+from xvt.workflow_config import (
+    WorkflowConfig,
+    clear_burn_fingerprint,
+    get_workflow_config,
+    resolve_target_language,
+)
 
 
 def inspect_input(input_value: str) -> dict[str, Any]:
@@ -433,6 +438,81 @@ def source_audio_missing_failure(job: Job) -> str | None:
         ):
             return error
     return None
+
+
+def source_revisions_at_risk(job: Job) -> str | None:
+    """重新生成源 cue 会静默回退源侧修订时返回原因文案，否则 ``None``（T7）。
+
+    源 cue 有登记但文件丢失或 checksum 失效时，``continue`` / ``resume`` 会重新生成源
+    cue，而重新生成只能得到修订前的基线（转写 checkpoint 加纯函数分段，或重新解析输入
+    字幕）。登记的若是源文修订或重分段之后的版本，新 checksum 必然不同，
+    ``register_source_cues`` 会按 T1 失效完整下游——用户的修订被静默回退，再拿回退后的
+    文本付费重译。
+
+    命中条件，两条同时成立：
+
+    - ``source_cues`` **有登记但无效**；
+    - 至少一项**源侧修订记录**仍然有效：``source_review_revision`` checksum 有效且其
+      ``reviewed_source_cues_checksum`` 等于 ``source_cues`` 的**登记** checksum（文件丢了
+      也拿得到登记值），或者 ``translation_resegmentation`` checksum 有效（这份记录不带
+      checksum，靠不变量判定：凡是改写 ``source_cues`` 的路径都会摘掉或替换它）。
+
+    ``translation_review_revision`` **不是**触发条件：words checkpoint 或输入字幕副本有效
+    时重新生成逐字节相同，它不会丢；拿它触发会误拦，用户照提示放弃还会删掉一条本来保得
+    住的记录。源侧记录命中时它的丢失由文案点名。
+
+    **只给原因，不给导航命令**：命令由消费方各自接（``status`` 经 ``_job_command`` 做
+    resolve 与引号），与 ``pending_translation_import_blocker`` 同一写法。``status`` /
+    ``continue`` / ``resume`` / ``drop-source-revisions`` 共用这一份判定与这一句原因。
+
+    严格只读：不写盘、不登记 artifact、不改 stage。
+    """
+
+    # recovery 顶层 import 了 pipeline，这里只能函数级 import（与
+    # pending_translation_import_blocker 同一处理）。
+    from xvt.recovery import valid_artifact_path
+
+    registered_checksum = artifact_checksum_for(job, "source_cues")
+    if registered_checksum is None or valid_artifact_path(job, "source_cues") is not None:
+        return None
+
+    revisions: list[str] = []
+    revision_path = valid_artifact_path(job, "source_review_revision")
+    if revision_path is not None:
+        try:
+            revision = json.loads(revision_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            revision = None
+        if (
+            isinstance(revision, dict)
+            and revision.get("reviewed_source_cues_checksum") == registered_checksum
+        ):
+            revisions.append("源文人工修订（source_review_revision）")
+    if valid_artifact_path(job, "translation_resegmentation") is not None:
+        revisions.append("重分段（translation_resegmentation）")
+    if not revisions:
+        return None
+
+    source_path = artifact_path(job, "source_cues")
+    named = "与".join(revisions)
+    reason = (
+        f"源 cue 文件 {source_path} 已丢失或内容与登记不符，而登记的是{named}之后的版本；"
+        f"重新生成只能得到修订前的基线，{named}会被静默回退"
+    )
+    if valid_artifact_path(job, "translation_review_revision") is not None:
+        reason += "，译文人工修订（translation_review_revision）也会随之失效"
+    reason += "。"
+    # 与 SourceRevisionResult.retranslation_required 同一口径：只看有没有目标语言。
+    if resolve_target_language(job) is not None:
+        reason += "全部译文需要重新翻译（API 模式付费，Agent 模式重新回填）。"
+    workflow = get_workflow_config(job)
+    if workflow is not None and workflow.burn:
+        reason += "烧录成品需要重新烧录。"
+    reason += (
+        f"首选把备份放回 {source_path}：这样不丢任何东西；重新生成需要的输入（Job 内字幕"
+        "副本、media.json、转写 checkpoint 或原始媒体）不全时，这也是唯一能走通的出口。"
+    )
+    return reason
 
 
 def pending_translation_import_blocker(job: Job, config: WorkflowConfig) -> str | None:

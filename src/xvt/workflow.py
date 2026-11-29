@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -56,6 +57,7 @@ from xvt.pipeline import (
     semantic_review_satisfied,
     semantic_review_waiting,
     source_audio_missing_failure,
+    source_revisions_at_risk,
     source_selection_matches,
     translation_polish_satisfied,
     translation_progress_rebuildable,
@@ -1861,6 +1863,18 @@ def continue_workflow(
         source_audio_missing = source_audio_missing_failure(job)
         if source_audio_missing is not None:
             raise SourceAudioMissingError(source_audio_missing)
+        # T7：源 cue 丢失 / 失效，而登记的是源文修订或重分段之后的版本。重新生成只能得到
+        # 修订前的基线，register_source_cues 会静默回退修订并失效完整下游，随后付费重译。
+        # 必须在重新生成**之前**拒绝；放在 E16 之后（E16 是终态，status 侧同序），取
+        # source_cues 之前。这里之前只有 load_job 与 WORKFLOW_STARTED，没有写盘，Job 一个字节
+        # 都不改。远程 Job 缺 media_info / 转写 checkpoint 时下面直接调
+        # resume_remote_transcription、不经 resume_job，所以这道守卫不能只靠 resume_job 那道。
+        source_revisions = source_revisions_at_risk(job)
+        if source_revisions is not None:
+            raise UserInputError(
+                f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
+                f"{shlex.quote(str(path))}，再重新运行 continue。"
+            )
         # source_srt 缺失说明转写腿在 QA/渲染处中断（例如 QA needs_review 后
         # 被人工确认放行）：与缺 source_cues 一样先补齐转写腿再推进。
         source_cues = valid_artifact_path(job, "source_cues")

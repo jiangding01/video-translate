@@ -47,7 +47,7 @@
 | T4 | 低 | `workflow.py:975-977` | `_burn_satisfied` 中「v2 proof 字段残缺 → 判未完成」的防御分支零覆盖（变异 M3 存活）；写入方从不写出残缺 proof，当前不可达 | ○ + ✅ | 已修（第 5 批） |
 | T5 | 低 | `test_pipeline_resegment.py`、`test_pipeline_revision.py` | 重分段之后没有任何测试跑 `continue` / `status`；源文修订之后只有一处。读码看失效逻辑正确，但跨命令场景没有测试证明 | ✅ | 已修（第 5 批） |
 | T6 | 低 | `recovery.py`（`status` 导航） | T1 修复的已知残留：已经被 T1 弄坏的在途 Job（源 cue 已换新、译文仍是旧时间轴）登记值与文件一致，修复后的登记入口发现不了。要发现它们，需在 `status` 里加一次只读的 `source_cues_checksum` 交叉核对（语义与确认类报告已记该字段），属于新增判定面 | △ | 待决策 |
-| T7 | 低 | `transcription/shared.py`（`register_source_cues`，T1 修复后） | 做过源文修订、重分段或译文人工修订的 Job，源 cue 文件丢失后被 `continue` / `resume` 重新生成时，这些修订随旧源 cue 一起失效并触发重译（有 `artifact_invalidated` 留痕），不会先等人工确认。方案第二版的守卫经审查需要转写入口、`recovery`、批处理三处共用只读谓词并按 Job 类型给出口，用户决定拆出另立（照 `pending_translation_import_blocker` 的模式） | ✅ | 待决策 |
+| T7 | 低 | `transcription/shared.py`（`register_source_cues`，T1 修复后） | 做过源文修订、重分段或译文人工修订的 Job，源 cue 文件丢失后被 `continue` / `resume` 重新生成时，这些修订随旧源 cue 一起失效并触发重译（有 `artifact_invalidated` 留痕），不会先等人工确认。方案第二版的守卫经审查需要转写入口、`recovery`、批处理三处共用只读谓词并按 Job 类型给出口，用户决定拆出另立（照 `pending_translation_import_blocker` 的模式） | ✅ | 已修（[方案](SOURCE_REVISION_REGEN_GUARD_PLAN.md)：`continue` / `resume` 在重新生成前拒绝，`status` 归 `manual_fix`，出口 `xvt drop-source-revisions`；残留见方案「实施记录」） |
 
 ## 审查确认无问题的检查面
 

@@ -20,6 +20,7 @@ from xvt.pipeline.common import (
     checksum,
     load_cues,
     load_user_response_json,
+    source_revisions_at_risk,
     translation_qa_context,
     write_json,
 )
@@ -566,6 +567,83 @@ def apply_source_review_fixes(
         invalidated_kinds=tuple(lost_kinds),
         qa_status=report.status,
         retranslation_required=resolve_target_language(job) is not None,
+    )
+
+
+# `drop-source-revisions` 摘掉的两项源侧修订记录。只摘登记、不删文件，也**不**带失效闭包：
+# 之后的 continue / resume 重新生成源 cue 时，register_source_cues 会按 T1 的既有逻辑
+# 失效完整下游与 translation_review_revision，失效语义仍然只有那一份实现。
+_DROPPED_SOURCE_REVISION_KINDS = frozenset(
+    {
+        ArtifactKind.SOURCE_REVIEW_REVISION,
+        ArtifactKind.TRANSLATION_RESEGMENTATION,
+    }
+)
+
+
+@dataclass(frozen=True)
+class DroppedSourceRevisions:
+    """``drop-source-revisions`` 摘掉的登记（kind 与路径，文件都留在原处）。"""
+
+    dropped: tuple[tuple[str, Path], ...]
+    workflow: bool
+
+
+def drop_source_revisions(
+    job_file: str | Path,
+    *,
+    event_sink: EventSink | None = None,
+) -> DroppedSourceRevisions:
+    """确认放弃源侧修订，让丢了源 cue 的 Job 能按 T1 的既有路径重新生成（T7）。
+
+    源 cue 有登记却丢失 / 失效、而登记的是源文修订或重分段之后的版本时，``continue``
+    / ``resume`` 在重新生成之前拒绝（谓词 ``pipeline.common.source_revisions_at_risk``）。
+    本命令是「确认丢弃」的唯一入口，对所有 Job 类型都走得通——``rebuild-source`` 对纯字幕
+    Job 不支持、对平台字幕与用户源字幕 Job 会改策略，不能拿它当出口。
+
+    只做一件事：从登记里摘掉 ``source_review_revision`` 与 ``translation_resegmentation``，
+    每项一条 ``artifact_invalidated``，一次 ``save_job``。不删文件，不碰 ``source_cues`` 的
+    登记、下游产物、stage 与 ``source_strategy``，不改 config，因此不新增事件类型。
+
+    谓词未命中时以 ``UserInputError``（退出码 2）拒绝：源 cue 仍有效时没有任何东西会丢，
+    没有源侧修订记录时没得放弃，报成功会让用户以为自己改对了 Job。
+    """
+
+    job = load_job(job_file)
+    if source_revisions_at_risk(job) is None:
+        if artifact_checksum_for(job, "source_cues") is None:
+            detail = "job has no registered source_cues"
+        elif valid_artifact_path(job, "source_cues") is not None:
+            detail = "source_cues is still checksum-valid, so regenerating would lose nothing"
+        else:
+            detail = (
+                "no valid source-side revision record (source_review_revision matching the "
+                "registered source_cues, or translation_resegmentation)"
+            )
+        raise UserInputError(f"job has no source revisions at risk to drop: {detail}")
+
+    dropped = [
+        artifact for artifact in job.artifacts if artifact.kind in _DROPPED_SOURCE_REVISION_KINDS
+    ]
+    job.artifacts = [
+        artifact
+        for artifact in job.artifacts
+        if artifact.kind not in _DROPPED_SOURCE_REVISION_KINDS
+    ]
+    save_job(job)
+    if event_sink:
+        for artifact in dropped:
+            event_sink(
+                create_event(
+                    EventType.ARTIFACT_INVALIDATED,
+                    **job_event_fields(job.id, get_job_file(job)),
+                    kind=artifact.kind,
+                    path=artifact.path,
+                )
+            )
+    return DroppedSourceRevisions(
+        dropped=tuple((artifact.kind, Path(artifact.path)) for artifact in dropped),
+        workflow=get_workflow_config(job) is not None,
     )
 
 
