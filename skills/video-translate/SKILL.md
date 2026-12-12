@@ -111,6 +111,8 @@ Before starting, run `uv run --no-sync xvt doctor`. Use `uv run --no-sync xvt ..
 
    It only removes the two revision registrations (files stay on disk); afterwards `continue` (workflow Job) or `resume` (atomic Job) regenerates the source subtitles and invalidates downstream per the usual rules, and fails if the inputs it needs (in-Job subtitle copy, `media.json`, transcription checkpoint, original media) are missing. Put a backup back **before** dropping, not after.
 
+   A local Job records the content identity of its source file (`config.local_source_identity`: path, size, timestamps, SHA-256). If the user replaced the source file in place with different content, `continue` (when work remains), `resume`, and `rebuild-source` refuse with exit code 2 before writing anything ("本地源媒体在 Job 创建后被换成了内容不同的文件"); `status` reports `manual_fix` with no command, or keeps `complete` with an appended note when nothing is left to do. Do not try to push the old Job forward onto the new file and do not hand-edit `job.json`: either put the original file back and rerun `status`, or create a **new** Job from the new file. Touching, `chmod`, or copying the same content back is not a replacement and is not flagged. Atomic commands (`translate`, `apply`, `import-translation`, `burn`, `preview`, …) do not run this check yet, so after a replacement use only `status`.
+
    To polish an existing checksum-valid translation on an end-to-end Job, run:
 
    ```bash

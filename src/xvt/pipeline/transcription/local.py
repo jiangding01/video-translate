@@ -22,8 +22,11 @@ from xvt.job_store import create_job, get_job_directory, get_job_file, save_job
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Cue, Job, StageName, StageStatus, Transcript, Word
 from xvt.pipeline.common import (
+    LOCAL_SOURCE_IDENTITY_KEY,
     add_artifact,
     error_category,
+    local_source_identity_record,
+    local_source_stat,
     set_stage,
     silent_source_exit_hint,
     write_json,
@@ -67,10 +70,13 @@ def _reject_silent_source(job: Job, source: Path | str, media_info: MediaInfo | 
     不满足同源条件时不额外探测，照旧交给 ffmpeg。
 
     同源且记着无音轨时，拒绝之前**现场再探测一次**：``resume`` / ``continue`` 拿的是读回的
-    旧 ``media.json``，用户可能已在同一路径换上带音轨的文件。复核有音轨就照常规范化；
-    复核本身失败（ffprobe 报错、文件读不到）时说明不了「没有音轨」，不拦，交给 ffmpeg，
-    即回到加判定之前的行为——真无声的话 ffmpeg 照样失败。``CommandCancelled`` 是
-    ``BaseException``，不在捕获范围内，取消照常传出。复核只读，不刷新 ``media.json``。
+    旧 ``media.json``。登记了本地源身份的 Job 原位换文件后，在入口就被
+    ``local_source_media_check`` 拒绝，走不到这里；没有身份的旧 Job 也会被 ``media_info``
+    的 size 证伪拦下。所以这次复核只在「没有身份的旧 Job、换成大小完全相同的文件」时才
+    走得到。复核有音轨就照常规范化；复核本身失败（ffprobe 报错、文件读不到）时说明不了
+    「没有音轨」，不拦，交给 ffmpeg，即回到加判定之前的行为——真无声的话 ffmpeg 照样失败。
+    ``CommandCancelled`` 是 ``BaseException``，不在捕获范围内，取消照常传出。复核只读，
+    不刷新 ``media.json``。
 
     出口文案由 ``pipeline.common.silent_source_exit_hint`` 按 Job 配置生成，点名实际生效的
     选项（``rebuild-source --strategy asr`` / ``--source-strategy asr`` / ``--align-subtitles``），
@@ -571,7 +577,15 @@ def run_local_transcription(
     current_stage = StageName.INSPECT
     try:
         set_stage(job, current_stage, StageStatus.RUNNING, event_sink)
+        # 本地源身份与 media_info 在同一次 save_job（add_artifact 里那次）落盘：之后原位把
+        # 源换成内容不同的文件，status / continue / resume / rebuild-source 据此 fail closed。
+        # 第一次 stat 取在探测之前，探测与哈希都落在两次 stat 之间：media.json 与身份描述的
+        # 必然是同一份文件。
+        stat_before_probe = local_source_stat(source)
         media_info = probe_media(source)
+        job.config[LOCAL_SOURCE_IDENTITY_KEY] = local_source_identity_record(
+            source, stat_before=stat_before_probe
+        )
         media_path = get_job_directory(job) / "artifacts" / "media.json"
         media_path.parent.mkdir(parents=True, exist_ok=True)
         write_json(media_path, asdict(media_info))

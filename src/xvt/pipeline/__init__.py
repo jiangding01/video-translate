@@ -18,13 +18,18 @@ from __future__ import annotations
 
 from xvt.pipeline.burnin import burn_translated_job, preview_translated_job
 from xvt.pipeline.common import (
+    LOCAL_SOURCE_IDENTITY_KEY,
     add_artifact,
     artifact_checksum_for,
     error_category,
     inspect_input,
     interrupt_running_stage,
     is_subtitle_input,
+    local_source_media_check,
+    local_source_stat,
     pending_translation_import_blocker,
+    rebind_local_source_identity,
+    registered_local_source_identity,
     resolved_translation_policy,
     source_audio_missing_failure,
     source_revisions_at_risk,
@@ -112,6 +117,7 @@ from xvt.pipeline.translation import (
 )
 
 __all__ = [
+    "LOCAL_SOURCE_IDENTITY_KEY",
     "REPAIR_POLISH_DRAFT_MANUAL_FIX_MESSAGE",
     "REVISION_FINGERPRINT_LENGTH",
     "SOURCE_REVIEW_STEM_PREFIX",
@@ -154,7 +160,11 @@ __all__ = [
     "error_category",
     "interrupt_running_stage",
     "is_subtitle_input",
+    "local_source_media_check",
+    "local_source_stat",
     "pending_translation_import_blocker",
+    "rebind_local_source_identity",
+    "registered_local_source_identity",
     "prepare_agent_translation",
     "prepare_agent_semantic_review",
     "prepare_source_review",

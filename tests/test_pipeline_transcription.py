@@ -518,7 +518,13 @@ class TranscriptionPipelineTest(unittest.TestCase):
             self.assertEqual(data["stages"]["normalize_audio"]["status"], "failed")
 
     def test_resume_rechecks_a_stale_silent_probe_before_rejecting(self) -> None:
-        """首跑因无声被拦，用户在同一路径换上带音轨的文件后 resume：不能据旧 media.json 误报。"""
+        """没有本地源身份的旧 Job：首跑因无声被拦，同一路径换上**同样大小**、带音轨的文件后
+        resume，不能据旧 media.json 误报。
+
+        登记了身份的 Job 换文件后在入口就被拒（见下一条用例）；旧 Job 换成大小不同的文件会被
+        ``media_info`` 的 size 证伪拦下。所以复核只在「旧 Job、同 size 替换」时才走得到，替换
+        内容保持与 fixture 的 ``size_bytes``（5 字节）同长。
+        """
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -537,8 +543,13 @@ class TranscriptionPipelineTest(unittest.TestCase):
             job_file = next((root / "jobs").glob("*/job.json"))
             media_json = json.loads((job_file.parent / "artifacts" / "media.json").read_text())
             self.assertFalse(media_json["has_audio"])
+            # 退回没有身份的旧 Job。
+            legacy = load_job(job_file)
+            del legacy.config["local_source_identity"]
+            save_job(legacy)
 
-            media.write_bytes(b"video with audio")
+            media.write_bytes(b"VIDEO")
+            self.assertEqual(media.stat().st_size, media_json["size_bytes"])
             transcript = Transcript(
                 language="en", engine="mlx", words=(Word("Hello.", 1000, 1800, 0.9),)
             )
@@ -562,6 +573,42 @@ class TranscriptionPipelineTest(unittest.TestCase):
             self.assertEqual(
                 json.loads((job_file.parent / "artifacts" / "media.json").read_text()), media_json
             )
+
+    def test_resume_rejects_a_swapped_source_on_a_job_with_identity(self) -> None:
+        """登记了本地源身份的 Job：同一路径换上内容不同的文件后 resume 在入口就被拒，
+        走不到无声复核，也不调用 ffmpeg 与 ASR，job.json 一个字节不改。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "input.mp4"
+            media.write_bytes(b"video")
+            with (
+                patch(
+                    "xvt.pipeline.transcription.local.probe_media",
+                    return_value=self._probed_media_info(media, has_audio=False),
+                ),
+                patch("xvt.pipeline.transcription.local.run_command"),
+            ):
+                with self.assertRaises(UserInputError):
+                    run_local_transcription(media, root, language="en")
+            job_file = next((root / "jobs").glob("*/job.json"))
+            self.assertIn("local_source_identity", load_job(job_file).config)
+
+            media.write_bytes(b"VIDEO")  # 同 size：落到哈希那一段
+            before = job_file.read_bytes()
+            with (
+                patch("xvt.pipeline.transcription.local.probe_media") as recheck,
+                patch("xvt.pipeline.transcription.local.run_command") as run_command_mock,
+                patch("xvt.pipeline.transcription.local.transcribe_audio") as transcribe,
+            ):
+                with self.assertRaises(UserInputError) as raised:
+                    resume_job(job_file)
+
+            self.assertIn("被换成了内容不同的文件", str(raised.exception))
+            recheck.assert_not_called()
+            run_command_mock.assert_not_called()
+            transcribe.assert_not_called()
+            self.assertEqual(job_file.read_bytes(), before)
 
     def test_recheck_that_still_finds_no_audio_rejects(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

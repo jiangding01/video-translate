@@ -5,7 +5,7 @@ import shlex
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -773,7 +773,53 @@ def build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
     """
 
     with readonly_checksum_scope():
-        return _build_recovery_plan(job_or_file)
+        job = job_or_file if isinstance(job_or_file, Job) else load_job(job_or_file)
+        return _with_local_source_check(job, _build_recovery_plan(job))
+
+
+def _with_local_source_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
+    """本地源媒体被换成内容不同的文件时，在内部判定的外层改写计划。
+
+    放在外层：``_build_recovery_plan`` 的判定顺序一处不动，不抢 relink、导入译文、E16 等
+    分支。必须在 ``readonly_checksum_scope`` 之内调用，谓词第 3 段的哈希与烧录指纹回退共用
+    同一份记忆化。
+
+    - 已完成、且没有剩余工作（``workflow_has_pending_work`` 为假）：保持 complete，只在原因
+      后加注。交付物对应原文件，目标已经达成；改判失败会让批处理永远返回 6。
+    - 其余（含「complete 但转写腿要修」）：改判 ``manual_fix``，原因换成谓词文案，按白名单
+      清空命令与路径字段；``current_stage`` 等状态字段保留，与其他 ``manual_fix`` 分支一致。
+
+    严格只读：``status`` 不重新绑定身份。
+    """
+
+    from xvt.pipeline.common import local_source_media_check
+
+    check = local_source_media_check(job)
+    if check.reason is None:
+        return base
+    if base.category == "complete":
+        from xvt.workflow import workflow_has_pending_work
+
+        config = get_workflow_config(job)
+        if config is None or not workflow_has_pending_work(job, config):
+            return replace(
+                base,
+                reason=(
+                    f"{base.reason}注意：本地源媒体在 Job 创建后被换成了内容不同的文件："
+                    f"{check.path}。交付物对应原文件；要处理新文件，请用它新建 Job。"
+                ),
+            )
+    return replace(
+        base,
+        category="manual_fix",
+        reason=check.reason,
+        primary_command=None,
+        prerequisite_commands=(),
+        alternative_commands=(),
+        input_paths=(),
+        report_paths=(),
+        advance_steps=(),
+    )
 
 
 def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:

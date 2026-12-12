@@ -4360,6 +4360,40 @@ class WorkflowReusesPipelineHelpersTest(unittest.TestCase):
             xvt.pipeline.common.source_revisions_at_risk,
         )
 
+    def test_local_source_identity_predicate_is_the_pipeline_implementation(self) -> None:
+        """本地源身份：`continue` 的源变化门、`resume` / `rebuild-source` 的入口拒绝、
+        `batch-continue` 的重新绑定与 `status` 的外层包装读同一份谓词与同一个重新绑定函数。
+
+        各判一遍时，快路径或证伪条件只改一边，`status` 会推荐一条被拒的 `continue`，或让
+        `continue` 把旧时间轴沿用到新文件上，两边都绿。
+        """
+
+        common = xvt.pipeline.common
+        resume = xvt.pipeline.transcription.resume
+        local = xvt.pipeline.transcription.local
+        # workflow 实际用的四个：continue 的门与重新绑定、relink 的身份同步。
+        for name in (
+            "local_source_media_check",
+            "rebind_local_source_identity",
+            "registered_local_source_identity",
+            "local_source_stat",
+        ):
+            with self.subTest(consumer="workflow", name=name):
+                self.assertIs(getattr(xvt.workflow, name), getattr(common, name))
+        self.assertIs(xvt.batch.rebind_local_source_identity, common.rebind_local_source_identity)
+        for name in (
+            "transcription_source_media_check",
+            "rebind_local_source_identity",
+            "registered_local_source_identity",
+            "local_source_identity_record",
+            "local_source_stat",
+        ):
+            with self.subTest(consumer="resume", name=name):
+                self.assertIs(getattr(resume, name), getattr(common, name))
+        for name in ("local_source_identity_record", "local_source_stat"):
+            with self.subTest(consumer="local", name=name):
+                self.assertIs(getattr(local, name), getattr(common, name))
+
     def test_batch_error_category_helper_is_the_pipeline_implementation(self) -> None:
         """`batch.py` 曾有第四份同样的副本，一并钉住。
 
