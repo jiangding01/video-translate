@@ -824,7 +824,12 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
     if source_cues is None:
         # 本模块对 pipeline 子模块一律函数级导入，见 _cue_retranslation_apply_command
         # 等处的既有写法。
-        from xvt.pipeline.common import source_audio_missing_failure, source_revisions_at_risk
+        from xvt.pipeline.common import (
+            silent_source_exit_hint,
+            source_audio_missing_failure,
+            source_no_audio_failure,
+            source_revisions_at_risk,
+        )
 
         # T7：源 cue 丢失 / 失效而登记的是源文修订或重分段之后的版本。排在本块**最前面**、
         # 早于 source_rebuild_requested 与全部 retryable：continue / resume 只要谓词命中就
@@ -841,6 +846,22 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
                 f"{source_revisions}确认放弃这些修订时运行 drop-source-revisions，"
                 "之后再重新生成源字幕。",
                 primary_command=_job_command("drop-source-revisions", job_file),
+            )
+        # 源媒体没有音轨导致 normalize 失败（含旧版本留下的 Job：谓词按 media_info 状态判定、
+        # 不读 error 文本）。排在 T7 之后：continue 先过 T7 守卫再转写。排在
+        # source_rebuild_requested 之前：无声源上重跑 rebuild-source 必然再失败。也自然排在
+        # 远程「重新获取素材」的 retryable 之前：downloaded_media 有效时 continue 直接复用
+        # 同一份无声文件。出口是新建 Job、要用户自己的字幕路径，所以不给命令（与 T7 同理）。
+        # 分支内先判 E16（防御性）：continue 对 E16 最先拒绝，写法与 T7 块内同构。
+        silent_source = source_no_audio_failure(job)
+        if silent_source is not None:
+            if source_audio_missing_failure(job) is not None:
+                return _source_audio_missing_manual_fix(plan)
+            return plan(
+                "manual_fix",
+                f"源媒体没有音轨（{silent_source}），当前 Job 无法生成源时间轴。"
+                + silent_source_exit_hint(job),
+                primary_command=None,
             )
         if job.config.get("source_rebuild_requested") is True and _source_can_be_rebuilt(
             job, valid_artifacts

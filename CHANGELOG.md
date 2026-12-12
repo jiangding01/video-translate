@@ -10,9 +10,11 @@
 
 ### Fixed
 
+- **源媒体没有音轨导致转写失败后，`status` 不再推荐必然再失败的命令，并点名根因与出口。** 此前远程 Job 下到无声媒体（下载闸门没拦）后 `status` 给 `retryable` + `continue`；带源字幕的 Job 跑 `rebuild-source --strategy asr` 遇无声源后，`status` 与失败输出反复推荐同一条 `rebuild-source`；本地无声失败只给一句通用的「不能自动续跑」，`batch-continue` 汇总里根因完全消失。现在 `status` 一律归 `manual_fix`、不推荐命令，原因写明「源媒体没有音轨（路径），当前 Job 无法生成源时间轴」并给出对这个 Job 真正可执行的出口（新建 Job）；识别按 Job 状态（`media.json` 的 `has_audio`）判定、不读错误文本，旧版本留下的 Job 同样覆盖。转写入口的报错改为点名实际需要音频的那个选项（`rebuild-source --strategy asr` / `--source-strategy asr` / `--align-subtitles`），与 `status` 逐字共用一份文案；远程 Job 额外提示可改用平台字幕或手动下载带音轨的视频。**`rebuild-source` 遇无声源且没有可复用的词级转写或规范化音频时，在改动 Job 之前以退出码 2 拒绝**（「本次未改动 Job」），此前它会先失效源字幕与下游、写下修复意图，最后才在规范化处失败。`continue` / `resume` 不加提前拒绝（重跑只多一次 ffprobe）。残留：本地 Job 原位换源文件后 `continue` 不刷新 `media.json`；远程 Job 没有可复用下载文件时 `rebuild-source` 仍会先改 Job 再失败（之后 `status` 给出的出口是对的）。
+
 - **源文修订或重分段仍有效时，源 cue 丢失后 `continue` / `resume` 不再静默回退修订并重译。** 此前重新生成只能得到修订前的基线，修订连同译文与全部下游被静默失效，再付费重译。现在重新生成之前先以退出码 2 拒绝（Job 不改），文案写明会丢什么并首选「把备份放回登记路径」；`status` 归 `manual_fix`，首选命令为 `xvt drop-source-revisions`；`batch-continue` 随 `manual_fix` 标 failed。守卫由唯一只读谓词 `source_revisions_at_risk` 提供，`rebuild-source` 不受影响。残留：修订文件与记录一起丢失、或只有译文人工修订时仍静默重新生成。
 
-- **本地无声视频需要转写时，给出可读报错与出口，而不是一段 ffmpeg stderr。** 转写入口（规范化音频之前）发现源媒体没有音轨，就以退出码 2 失败并说明根因，不再调用 ffmpeg；拒绝之前会现场重新探测一次，所以你在同一路径换上带音轨的文件后 `resume` / `continue` 不会被旧的探测结果误拦。出口按是否提供过源字幕分两种：没提供，新建 Job 并加 `--subtitles`；已提供却要求用音频对齐或重建时间轴（`--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`），去掉这些选项、保留源字幕原时间轴。`status` 对这类本地 Job 归为不可恢复、不推荐命令。**已知残留**：远程 Job 下到无声媒体而下载闸门没拦时，`status` 仍给 `retryable` + `continue`；带源字幕的本地 Job 改用 `rebuild-source --strategy asr` 遇无声源时 `status` 仍推荐该命令；`status` 的原因文案不点出「没有音轨」。
+- **本地无声视频需要转写时，给出可读报错与出口，而不是一段 ffmpeg stderr。** 转写入口（规范化音频之前）发现源媒体没有音轨，就以退出码 2 失败并说明根因，不再调用 ffmpeg；拒绝之前会现场重新探测一次，所以你在同一路径换上带音轨的文件后 `resume` / `continue` 不会被旧的探测结果误拦。出口文案与 `status` 的分类以本节第一条为准（当时登记的三条 `status` 残留已由它修复）。
 
 - **远程下载不再静默交出无声视频。** 某些站点的格式清单没有标注编码，yt-dlp 合并时丢弃了音轨：修复前「平台字幕或源字幕加 `--burn`」的 Job 会一路跑完、交出无声成品，需要转写的 Job 会失败但只给一段 ffmpeg stderr、看不出根因。现在无 Cookie / 非 YouTube 的直接下载完成后，如果 ffprobe 显示没有音轨而格式清单确有音频格式，就删掉文件并以退出码 3 失败，文案以 `[source-audio-missing]` 开头并指出根因；`status` 归为需手工处理且不推荐命令，`continue` 在重新下载之前就拒绝，`batch-continue` 跳过该条目。出口：手动下载带音轨的视频，用本地文件新建 `run`（已有字幕加 `--subtitles`）；升级 yt-dlp 之后仍需新建 Job。远程视频本身无声、预检失败无从判断时不拦。**已知残留**：原子 `burn` 补下载遇到后再跑仍会重下一遍；转写入口的可读报错、`--audio-multistreams` 自动修法待后续。
 

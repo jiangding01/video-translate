@@ -406,6 +406,17 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
     return _finish_resumed_source(job, cues, media_info, event_sink, regenerated=True)
 
 
+def _reject_silent_rebuild(source: Path) -> None:
+    """``rebuild-source`` 在动 Job 之前拒绝无声源：没有转写 checkpoint 时 ASR 必然需要音频。
+
+    调用点都在任何写盘（``media.json``、摘登记、改 config、``save_job``）之前，Job 原样不动；
+    CLI 随后打印的恢复建议照 Job 现状给出（旧版本留下的重建失败由 ``status`` 的无声失败分支
+    导向新建 Job）。有转写 checkpoint 时不调用：沿用 checkpoint 不需要音频。
+    """
+
+    raise UserInputError(f"源媒体没有音轨，无法用 ASR 重建源时间轴：{source}；本次未改动 Job。")
+
+
 def rebuild_source(
     job_file: str | Path,
     *,
@@ -461,6 +472,8 @@ def rebuild_source(
         )
         if reusable_remote_media is not None:
             reusable_remote_media_info = probe_media(reusable_remote_media)
+            if not reusable_remote_media_info.has_audio:
+                _reject_silent_rebuild(reusable_remote_media)
     if not is_remote:
         source = Path(job.input).expanduser()
         has_checkpoint = media_info is not None and (
@@ -470,6 +483,10 @@ def rebuild_source(
             raise ValueError("source rebuild requires an available local media file")
         if source.is_file() and not has_checkpoint:
             probed = probe_media(source)
+            # 判断条件刻意不复用 has_checkpoint：它把 media_info 也算进去，而「media_info
+            # 失效、normalized_audio 有效」时沿用 checkpoint 不需要音频，不应拒绝。
+            if not probed.has_audio and word_transcript is None and normalized_audio is None:
+                _reject_silent_rebuild(source)
             media_info = get_job_directory(job) / "artifacts" / "media.json"
             write_json(media_info, asdict(probed))
             add_artifact(job, "media_info", media_info, event_sink)

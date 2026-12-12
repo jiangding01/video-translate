@@ -168,13 +168,13 @@ ffmpeg -y -f lavfi -i testsrc=size=3840x2160:rate=30:duration=2 \
 
 `bv*` 让带原音的渐进流 18 排到纯视频流之前，多音轨视频只拿到 360p。YouTube 的选择器改为 `bv+ba/b`，`lang` 只用于挑音轨；其他站点保留 `bv*+ba/b`。同一份格式表新代码选 `137+140-0`，旧代码选 `18`。
 
-### E16 纯视频流 `acodec` 缺省、另有分离音频时，两种选择器都只下到无声视频 — ✅ 成因已确认；PR-a、PR-b 已修；残留待决策
+### E16 纯视频流 `acodec` 缺省、另有分离音频时，两种选择器都只下到无声视频 — ✅ 成因已确认；PR-a、PR-b、A 组已修；残留待决策
 
 E12 第二期方案的第二轮对抗审查用本机 yt-dlp 2026.11.23 的 `--load-info-json` 离线实测发现（实测，非推断）：纯视频流的 `acodec` 字段缺省（未知，而不是 `none`）、另有分离音频流时，`bv+ba/b` 与 `bv*+ba/b` 两种选择器都选中 `dash-v1080` 这一路视频流，没有合并音频，成品无声。推测成因是 yt-dlp 无法确认该流不含音频，便把它当成了「视频+音频」格式；这一点尚未读 yt-dlp 源码确认。**影响面**（哪些真实站点会给出这种形状）未调研。它与上限无关，也不是第二期改选择器引入的，所以未纳入第二期。修法方向待定，例如对 `acodec` 缺省的视频流显式要求合并 `ba`；需先确认真实站点的形状再决定。
 
-**成因已确认**（见 [调研报告](e16-silent-video-download-2026-11-29.md)，推测被实测证实或更正）。**PR-a 已修 (b)**：直接下载完成后 ffprobe 无音轨而格式清单有音频格式时 fail closed（`SourceAudioMissingError`，退出码 3，`[source-audio-missing]`），`status` 归 `manual_fix`、`continue` 提前拒绝。**PR-b 已修**：转写入口（`_normalize_audio` 之前）对同源且现场复核仍无音轨的源以 `UserInputError`（退出码 2）拒绝，按有无源字幕给两种出口。**待决策**：修法 (c)——探测到 E16 形状时只对这一次下载追加 `--audio-multistreams`。
+**成因已确认**（见 [调研报告](e16-silent-video-download-2026-11-29.md)，推测被实测证实或更正）。**PR-a 已修 (b)**：直接下载完成后 ffprobe 无音轨而格式清单有音频格式时 fail closed（`SourceAudioMissingError`，退出码 3，`[source-audio-missing]`），`status` 归 `manual_fix`、`continue` 提前拒绝。**PR-b 已修**：转写入口（`_normalize_audio` 之前）对同源且现场复核仍无音轨的源以 `UserInputError`（退出码 2）拒绝，出口文案后由 A 组改为按 Job 配置点名实际生效的选项。**A 组已修**（[方案](E16_STATUS_SILENT_SOURCE_PLAN.md)）：`status` 按 `media_info` 状态识别无声源转写失败（不读错误文本，旧 Job 也覆盖），归 `manual_fix`、不给命令、点名根因与新建 Job 的出口；`rebuild-source` 遇无声源且无转写 checkpoint 时在改动 Job 之前拒绝。**待决策**：修法 (c)——探测到 E16 形状时只对这一次下载追加 `--audio-multistreams`。
 
-**已知残留**：① 原子 `xvt burn` 在远程 Job 上补下载遇到 E16 后，再跑一次仍会重下一遍、下完才报同样的错；② `status` 里排在插入点之前的少数分支（await、`repair_polish_draft` 可重建、qa_blocked 系列），在标记残留且 Job 处于别的状态时仍可能推荐 `continue`，`continue` 会立即拒绝兜底（只能靠手工破坏才走得到）。**PR-b 残留**：③ 远程 Job 下到无声媒体而下载闸门没拦时，`status` 仍给 `retryable` + `continue`，必然再失败；④ 本地带用户字幕的 Job 跑 `rebuild-source --strategy asr` 遇无声源时，`status` 再推荐 `rebuild-source`；⑤ 本地无声失败时 `status` 原因文案不点出「没有音轨」；⑥ `run --source-strategy asr` 不带 `--subtitles` 时文案只提示补 `--subtitles`（两步才到出口）。
+**已知残留**：① 原子 `xvt burn` 在远程 Job 上补下载遇到 E16 后，再跑一次仍会重下一遍、下完才报同样的错；② `status` 里排在插入点之前的少数分支（await、`repair_polish_draft` 可重建、qa_blocked 系列），在标记残留且 Job 处于别的状态时仍可能推荐 `continue`，`continue` 会立即拒绝兜底（只能靠手工破坏才走得到）。**PR-b 残留**：③ 远程 Job 下到无声媒体而下载闸门没拦时，`status` 仍给 `retryable` + `continue`，必然再失败；④ 本地带用户字幕的 Job 跑 `rebuild-source --strategy asr` 遇无声源时，`status` 再推荐 `rebuild-source`；⑤ 本地无声失败时 `status` 原因文案不点出「没有音轨」；⑥ `run --source-strategy asr` 不带 `--subtitles` 时文案只提示补 `--subtitles`（两步才到出口）。③–⑥ 已由 A 组处理；A 组新登记的残留见 [恢复与回填契约](RECOVERY.md#无声源失败后的-status-与-rebuild-sourcee16-a-组)。
 
 ## 表现良好，不需改动
 

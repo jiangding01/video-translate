@@ -32,6 +32,7 @@ from xvt.job_store import get_job_file, load_job, save_job, utc_now
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Artifact, Cue, Job, StageName, StageStatus, Word
 from xvt.render import AssStyleOptions, effective_dimensions
+from xvt.source_selection import SourceStrategy
 from xvt.subtitles import SUPPORTED_SUBTITLE_EXTENSIONS, load_subtitles
 from xvt.translate import (
     TranslationPolicy,
@@ -438,6 +439,105 @@ def source_audio_missing_failure(job: Job) -> str | None:
         ):
             return error
     return None
+
+
+# NORMALIZE_AUDIO 之前可能失败的全部 stage。手写而不从 ``StageName`` 推导：运行时
+# IMPORT_SUBTITLES 排在 normalize 之前，与枚举顺序（``models.py``）不同；``stages.py`` 只有
+# 跳过表，没有可推导的全量顺序表。将来在 normalize 之前新增 stage 时必须同步这里。
+_NORMALIZE_AUDIO_UPSTREAM_STAGES = (
+    StageName.INSPECT,
+    StageName.ACQUIRE,
+    StageName.IMPORT_SUBTITLES,
+)
+
+
+def source_no_audio_failure(job: Job) -> str | None:
+    """Job 因源媒体没有音轨而在规范化处失败时返回无声源的路径，否则 ``None``。
+
+    「无声源导致转写失败」的**唯一**只读谓词，由 ``status`` 消费。按 Job 状态判定、不读
+    ``error`` 文本（PR-b 之前的 ffmpeg stderr、PR-b 的文案都能命中），四条同时成立才命中：
+
+    1. ``NORMALIZE_AUDIO`` 为 FAILED；
+    2. 它的上游 stage 都不是 FAILED——上游失败更新时，下游的 FAILED 是上一轮的残留；
+    3. ``media_info`` checksum 有效；
+    4. 其内容严格 ``has_audio is False`` 且 ``format_name != "remote"``（合成的远程元数据
+       没真下载过，不知道有没有音轨）。缺键、类型不对或 JSON 解析失败一律不命中。
+
+    任何一次跑通 normalize 都会把 ``NORMALIZE_AUDIO`` 置为 SUCCEEDED，谓词随之解除。
+
+    严格只读：不写盘、不登记 artifact、不改 stage。
+    """
+
+    # recovery 顶层 import 了 pipeline，这里只能函数级 import（与
+    # source_revisions_at_risk 同一处理）。
+    from xvt.recovery import valid_artifact_path
+
+    if job.stages[StageName.NORMALIZE_AUDIO].status is not StageStatus.FAILED:
+        return None
+    if any(
+        job.stages[stage].status is StageStatus.FAILED for stage in _NORMALIZE_AUDIO_UPSTREAM_STAGES
+    ):
+        return None
+    path = valid_artifact_path(job, "media_info")
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("has_audio") is not False
+        or data.get("format_name") == "remote"
+    ):
+        return None
+    source = data.get("path")
+    return source if isinstance(source, str) else None
+
+
+def silent_source_exit_hint(job: Job) -> str:
+    """无声源时「为什么需要音频 + 去哪儿」的文案；转写入口的报错与 ``status`` 共用。
+
+    纯函数，只读 ``job.config`` 与 ``job.input``。出口一律是新建 Job：已有 Job 上没有命令能
+    把 ``source_strategy`` / ``align_subtitles`` / ``source_rebuild_requested`` 改回去。按顺序
+    取第一条命中的规则；``source_rebuild_requested`` 排第一，且**不**点名
+    ``--source-strategy asr``——那是 ``rebuild-source`` 自己写进去的，用户没用过。
+    """
+
+    config = job.config
+    has_subtitles = bool(config.get("subtitles"))
+    if config.get("source_rebuild_requested") is True:
+        hint = "rebuild-source --strategy asr 需要音频来重建源时间轴；"
+        if has_subtitles:
+            hint += "请新建 Job，提供同一份源字幕，不做 ASR 重建（保留源字幕原时间轴）。"
+        else:
+            hint += "请新建 Job 并提供源字幕（--subtitles）。"
+    elif config.get("source_strategy") == SourceStrategy.ASR.value:
+        hint = (
+            "--source-strategy asr 需要音频；请新建 Job 并提供源字幕（--subtitles），"
+            "--source-strategy 用 auto 或 subtitles。"
+        )
+    elif config.get("align_subtitles") is True:
+        hint = (
+            "--align-subtitles 需要音频；请新建 Job，提供同一份源字幕，去掉 --align-subtitles"
+            "（保留源字幕原时间轴）。"
+        )
+    elif has_subtitles:
+        hint = (
+            "当前 Job 需要音频才能生成源时间轴；请新建 Job，提供同一份源字幕，"
+            "并加 --source-strategy subtitles。"
+        )
+    else:
+        hint = "转写需要音频；如果已有字幕，请新建 Job 并提供源字幕（--subtitles）。"
+    parsed = urlparse(job.input)
+    if parsed.scheme in {"http", "https"} and parsed.hostname:
+        hint += (
+            "新建 Job 时 --subtitles 不能与 --youtube-subtitles 同用；平台提供字幕的话，也可以用 "
+            "--youtube-subtitles --subtitle-language LANG --source-strategy subtitles 直接用平台"
+            "字幕（只有自动字幕时再加 --allow-auto-subtitles）。如果站点其实有音频，可以手动下载"
+            "带音轨的视频，改用本地文件运行。"
+        )
+    return hint
 
 
 def source_revisions_at_risk(job: Job) -> str | None:
