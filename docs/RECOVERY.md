@@ -364,11 +364,28 @@
 需要转写（或对齐、重建时间轴）的 Job，在 `_normalize_audio` 调用 ffmpeg 之前，由 `transcription/local._reject_silent_source` 判定源媒体有没有音轨；`_normalize_audio_and_transcribe` 与 legacy 的 `remote._process_acquired_media` 两个调用方都显式传入 `media_info`（keyword-only、无默认值）。
 
 - **触发条件**：调用方手里的 `media_info` 与这份 source 同源（`path == str(source)`），且不是 `media_info_from_remote_metadata` 合成的 `format_name="remote"`，且 `has_audio` 为假。不同源或没有 media_info 时不额外探测，照旧交给 ffmpeg——不需要下载视频的远程 Job 之后被原子 `burn` 补下了 `source_video`，`media.json` 不会刷新，不加同源条件会对有音轨的源误报。
-- **拒绝前现场复核**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件，所以拒绝前 `probe_media(source)` 再探测一次；复核有音轨就照常规范化，复核仍无音轨才抛 `UserInputError`（退出码 2），不调用 ffmpeg。复核本身失败（`OSError` / `RuntimeError` / `ValueError`）说明不了「没有音轨」，不拦，交给 ffmpeg（即改动前的行为）。复核只读，不刷新 `media.json`。
-- **两种出口**，判据是 `job.config["subtitles"]`（只在创建 Job 时由 `--subtitles` 写入、此后不改；不用 `input_subtitles` artifact，因为平台字幕也登记成它）：没提供源字幕，「如果已有字幕，请新建 Job 并提供源字幕（`--subtitles`）」；提供了，说明当前请求需要用音频对齐或重建时间轴（`--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`），请去掉这些选项、保留源字幕原时间轴。
-- **失败归属**：`NORMALIZE_AUDIO` 记 FAILED，`error_category=invalid_input`，沿用既有失败事件。本地 Job 的 `status` 归 `unrecoverable`，不推荐命令。
+- **拒绝前现场复核**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件，所以拒绝前 `probe_media(source)` 再探测一次；复核有音轨就照常规范化，复核仍无音轨才抛 `UserInputError`（退出码 2），不调用 ffmpeg。复核本身失败（`OSError` / `RuntimeError` / `ValueError`）说明不了「没有音轨」，不拦，交给 ffmpeg（即改动前的行为）。复核只读，不刷新 `media.json`：原位换上带音轨的文件后 `continue` 虽能越过这里，`media.json` 记的却仍是旧文件的时长与画幅（见下节已知残留），所以任何出口文案都不推荐原位换文件。
+- **出口文案**：`源媒体没有音轨，无法转写：{source}；` 加 `pipeline.common.silent_source_exit_hint(job)`。这个纯函数只读 `job.config` 与 `job.input`，按顺序取第一条命中的规则，点名实际生效的选项：`source_rebuild_requested` 为真 → 点名 `rebuild-source --strategy asr`（**不**点名 `--source-strategy asr`，那是 `rebuild-source` 自己写进去的），有 `subtitles` 时「新建 Job，提供同一份源字幕，不做 ASR 重建」，否则「新建 Job 并提供源字幕」；`source_strategy == asr` → 新建 Job 并提供 `--subtitles`，`--source-strategy` 用 auto 或 subtitles；`align_subtitles` 为真 → 新建 Job，提供同一份源字幕、去掉 `--align-subtitles`；有 `subtitles`（防御性兜底，现有路径到不了）→ 新建 Job 并加 `--source-strategy subtitles`；其余 → 新建 Job 并提供 `--subtitles`。远程 Job 再追加两句：`--subtitles` 不能与 `--youtube-subtitles` 同用、平台有字幕时可改用平台字幕；站点其实有音频时可手动下载带音轨的视频、改用本地文件。出口一律是新建 Job：已有 Job 上没有命令能把 `source_strategy` / `align_subtitles` / `source_rebuild_requested` 改回去。`status` 的无声失败分支（下节）逐字复用同一个函数。
+- **失败归属**：`NORMALIZE_AUDIO` 记 FAILED，`error_category=invalid_input`，沿用既有失败事件。`status` 归 `manual_fix`（下节）。
 
-**已知残留**：① 远程 Job 下到无声媒体而下载闸门没拦（站点无音频格式或预检失败）时，现在以 `UserInputError` 失败在 `NORMALIZE_AUDIO`，但 `status` 仍给 `retryable` + `continue`（`recovery.py:893-902`），必然再失败，且与文案「新建 Job」字面矛盾（改动前是 ffmpeg stderr 配同一推荐，属既有问题）；② 本地带用户字幕的 Job 跑 `rebuild-source --strategy asr` 遇无声源时，`status` 再推荐 `rebuild-source`（`recovery.py:825-834`），必然失败，且文案「去掉选项」在这个已改策略的 Job 上无法执行（既有问题）；③ 本地无声失败时 `status` 的原因文案不点出「没有音轨」，根因只在 stage error 与 `run` 输出里；④ `run --source-strategy asr` 不带 `--subtitles` 时文案只提示补 `--subtitles`，用户若保留 asr 会再撞第二种文案（两步才到出口）。
+### 无声源失败后的 `status` 与 `rebuild-source`（E16 A 组）
+
+[方案](E16_STATUS_SILENT_SOURCE_PLAN.md)。**识别**：唯一只读谓词 `pipeline.common.source_no_audio_failure(job)` **按 Job 状态判定、不读 `error` 文本**，所以 PR-b 的文案、PR-b 之前的 ffmpeg stderr 都能命中，旧版本留下的 Job 也覆盖到。四条同时成立时返回 `media_info` 记的源路径：
+
+1. `NORMALIZE_AUDIO` 为 FAILED；
+2. 上游 `INSPECT` / `ACQUIRE` / `IMPORT_SUBTITLES` 都不是 FAILED（上游失败更新时，下游的 FAILED 是上一轮的残留）。这份上游列表在 `common.py` 手写成常量：运行时 `IMPORT_SUBTITLES` 排在 normalize 之前，与 `StageName` 枚举顺序不同；将来在 normalize 之前新增 stage 时必须同步；
+3. `media_info` checksum 有效；
+4. 其内容严格 `has_audio is False` 且 `format_name != "remote"`（合成的远程元数据没真下载过）。缺键、类型不对或 JSON 解析失败一律不命中。
+
+任何一次跑通 normalize 都会把 `NORMALIZE_AUDIO` 置为 SUCCEEDED，谓词随之解除，不会残留。
+
+**`status` 的判定顺序**（`_build_recovery_plan` 的 `source_cues is None` 块）：T7 守卫 → **无声源失败** → `source_rebuild_requested` 未完成 → 对齐置信度死局 → 对齐后 QA 死局 → 源字幕可续跑 / 转写 checkpoint 可续跑（两条 `retryable`）→ E16 → 远程「重新获取素材」的 `retryable` → `unrecoverable`。无声分支命中时先判 E16（防御性，与 T7 块内同构：`continue` 对 E16 最先拒绝），否则归 `manual_fix`，原因是「源媒体没有音轨（路径），当前 Job 无法生成源时间轴。」加 `silent_source_exit_hint`，`primary_command` 为 `None`（出口是新建 Job，要用户自己的字幕路径，没法替用户拼命令，与 T7 同理）。排在 T7 之后，因为 `continue` 先过 T7 守卫再转写；排在 `source_rebuild_requested` 之前，因为无声源上重跑 `rebuild-source` 必然再失败；也自然排在远程 `retryable` 之前，因为 `downloaded_media` 有效时 `continue` 直接复用同一份无声文件。CLI 失败路径打印的「恢复建议」与 `batch-continue` 汇总的 `recovery_plan.reason` 来自同一份计划，随之带上根因。
+
+**`continue` / `resume` 不加提前拒绝**：重跑本地不用下载，远程 `downloaded_media` 有效时直接复用，只多一次 ffprobe 就会在 normalize 被同一个拒绝挡住，结果与提前拒绝相同；再加一道就多一处与 `_reject_silent_source` 同口径的判断。
+
+**`rebuild-source` 在改动 Job 之前拒绝无声源**：没有任何转写 checkpoint（`word_transcript` 与 `normalized_audio` 都不有效）时，ASR 必然需要音频。本地在现场探测 `job.input` 之后、写 `media.json` 之前，远程在探测可复用的下载文件之后，`has_audio` 为假即抛 `UserInputError`（退出码 2）：「源媒体没有音轨，无法用 ASR 重建源时间轴：{source}；本次未改动 Job。」此时不写 `media.json`、不摘登记、不改 config、不发事件、不 `save_job`。有转写 checkpoint 时不拦：沿用 checkpoint 不需要音频（本地判断刻意不复用把 `media_info` 也算进去的 `has_checkpoint`，「`media_info` 失效、`normalized_audio` 有效」照常成功）。远程 Job 没有可复用的下载文件时不拦，照旧重新下载。旧版本留下的「重建后无声失败」Job 再跑 `rebuild-source` 会被同一句拒绝，随后打印的恢复建议来自上面的无声分支，导向新建 Job。
+
+**已知残留**（详见 [方案「不做的事」](E16_STATUS_SILENT_SOURCE_PLAN.md#不做的事)）：① 本地 Job 原位换源文件后 `continue` / `resume` 不刷新 `media.json`，会带着旧的时长与画幅跑完（早于本方案存在，触及约束 1 / 4，另行立项；出口文案因此不推荐这条路径）；② 源字幕 QA 有 error 时推荐 `rebuild-source` 的分支用的 `_source_can_be_rebuilt` 不看音轨，理论上可能对无声源推荐它（`rebuild-source` 现在会不改 Job 直接拒绝，危害小；实测未找到触发路径）；③「合成 `media_info` + `xvt resume`」这条窄路径不被识别，落回原有行为（推断）；④ 远程 Job 没有可复用的下载文件时，`rebuild-source` 仍会先改 Job、重新下载，再在 normalize 失败（之后 `status` 给出的出口是对的）。PR-b 登记的四条残留（远程无声下载被推荐 `continue`、带字幕的 `rebuild-source` 遇无声源被反复推荐 `rebuild-source`、本地无声失败原因不点名、`--source-strategy asr` 两步才到出口）已由本节处理。
 
 ## 源媒体搬家后的路径重指
 

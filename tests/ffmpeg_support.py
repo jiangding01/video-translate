@@ -15,6 +15,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from functools import lru_cache
+from pathlib import Path
 
 FFMPEG_REQUIREMENT = (
     "FFmpeg integration tests require ffmpeg and ffprobe built with libass "
@@ -46,3 +47,30 @@ def ffmpeg_can_render_ass() -> bool:
         len(parts) >= 2 and parts[1] == "ass"
         for parts in (line.split() for line in result.stdout.splitlines())
     )
+
+
+MEDIA_TOOLS_REQUIREMENT = "media probing tests require ffmpeg and ffprobe on PATH"
+
+
+def media_tools_available() -> bool:
+    """ffmpeg 与 ffprobe 都在（只造小文件、真跑 ffprobe，不需要 ``ass`` 滤镜）。"""
+
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def make_lavfi_media(path: Path, *, audio: bool, size: str = "320x240", seconds: int = 2) -> Path:
+    """用 lavfi 造一份小视频：``audio=False`` 时没有音轨（``-an``），否则带一条正弦音轨。
+
+    视频编码用 FFmpeg 内置的 ``mpeg4``，不依赖 libx264。
+    """
+
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    command += ["-f", "lavfi", "-i", f"color=c=black:s={size}:d={seconds}"]
+    if audio:
+        command += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}", "-shortest"]
+        command += ["-c:a", "aac"]
+    else:
+        command += ["-an"]
+    command += ["-c:v", "mpeg4", str(path)]
+    subprocess.run(command, capture_output=True, check=True)
+    return path

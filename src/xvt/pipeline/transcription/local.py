@@ -21,7 +21,13 @@ from xvt.events import EventSink, EventType, create_event, job_event_fields
 from xvt.job_store import create_job, get_job_directory, get_job_file, save_job
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Cue, Job, StageName, StageStatus, Transcript, Word
-from xvt.pipeline.common import add_artifact, error_category, set_stage, write_json
+from xvt.pipeline.common import (
+    add_artifact,
+    error_category,
+    set_stage,
+    silent_source_exit_hint,
+    write_json,
+)
 from xvt.pipeline.transcription.shared import (
     AcquiredSubtitleCandidate,
     _record_candidate_qa,
@@ -66,11 +72,9 @@ def _reject_silent_source(job: Job, source: Path | str, media_info: MediaInfo | 
     即回到加判定之前的行为——真无声的话 ffmpeg 照样失败。``CommandCancelled`` 是
     ``BaseException``，不在捕获范围内，取消照常传出。复核只读，不刷新 ``media.json``。
 
-    出口按用户有没有提供源字幕分两种。判据是 ``job.config["subtitles"]``：它只在创建 Job 时
-    由 ``--subtitles`` 写入、此后不改；``input_subtitles`` artifact 不行，平台下载的字幕
-    同样登记成它，而那时走到这里的原因可能是自动的源选择，并非用户传了什么选项。
-    用户提供了源字幕却仍要规范化，只可能是显式要求了用音频建时间轴（对齐、强制 ASR
-    或 ``rebuild-source --strategy asr``），此时「请提供 --subtitles」是错的出口。
+    出口文案由 ``pipeline.common.silent_source_exit_hint`` 按 Job 配置生成，点名实际生效的
+    选项（``rebuild-source --strategy asr`` / ``--source-strategy asr`` / ``--align-subtitles``），
+    与 ``status`` 的无声失败分支逐字共用。
     """
 
     if (
@@ -86,14 +90,7 @@ def _reject_silent_source(job: Job, source: Path | str, media_info: MediaInfo | 
         return
     if rechecked.has_audio:
         return
-    reason = f"源媒体没有音轨，无法转写：{source}；"
-    if job.config.get("subtitles"):
-        raise UserInputError(
-            reason + "当前请求需要用音频对齐或重建时间轴（--align-subtitles / "
-            "--source-strategy asr / rebuild-source --strategy asr），无音轨时无法进行；"
-            "请去掉这些选项，保留源字幕原时间轴。"
-        )
-    raise UserInputError(reason + "如果已有字幕，请新建 Job 并提供源字幕（--subtitles）。")
+    raise UserInputError(f"源媒体没有音轨，无法转写：{source}；" + silent_source_exit_hint(job))
 
 
 def _normalize_audio(
