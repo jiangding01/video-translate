@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
+from ffmpeg_support import MEDIA_TOOLS_REQUIREMENT, make_lavfi_media, media_tools_available
+
+import xvt.job_store
+import xvt.pipeline.common
+from xvt.cli import main
+from xvt.errors import UserInputError
 from xvt.job_store import create_job, get_job_file, load_job, save_job
 from xvt.media import MediaInfo
 from xvt.models import Artifact, StageName, StageStatus, Transcript, Word
 from xvt.pipeline import rebuild_source
-from xvt.recovery import file_checksum
+from xvt.recovery import build_recovery_plan, file_checksum, valid_artifact_path
 from xvt.segment import segment_transcript, segmentation_config_for_preset
 from xvt.workflow import continue_workflow
 
@@ -408,3 +416,203 @@ class RebuildSourceTest(unittest.TestCase):
             artifact_kinds = {artifact.kind for artifact in rebuilt.artifacts}
             self.assertNotIn("translated_cues", artifact_kinds)
             self.assertNotIn("bilingual_srt", artifact_kinds)
+
+
+_SILENT_REBUILD = "本次未改动 Job"
+# status 无声失败分支独有的文本（E16 的文案也含「没有音轨」，不能拿它断言）。
+_SILENT_STATUS = "当前 Job 无法生成源时间轴"
+
+
+@unittest.skipUnless(media_tools_available(), MEDIA_TOOLS_REQUIREMENT)
+class SilentRebuildSourceTest(unittest.TestCase):
+    """``rebuild-source`` 在动 Job 之前拒绝无声源（方案 E16_STATUS_SILENT_SOURCE_PLAN 第 5 节）。
+
+    媒体由 ffmpeg lavfi 现造，ffprobe 真跑；ASR 桩掉。「零写盘」替换的是 ``resume`` 模块里
+    **调用点上的名字**（``wraps`` 真实实现）并断言调用次数为 0：替换定义处会让次数恒为 0、
+    测试假绿，所以先由有音频的对照用例证明这三处替换真的生效。只比对 ``media.json`` 字节
+    证伪不了「判断挪到 ``write_json`` 之后」：``probe_media`` 是确定性的，重写出的内容逐字相同。
+    """
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.subtitles = self.root / "source.srt"
+        self.subtitles.write_text("1\n00:00:00,200 --> 00:00:01,500\nHello.\n", encoding="utf-8")
+
+    def _writes(self) -> tuple[ExitStack, dict[str, object]]:
+        stack = ExitStack()
+        mocks = {
+            name: stack.enter_context(
+                patch(f"xvt.pipeline.transcription.resume.{name}", wraps=real)
+            )
+            for name, real in (
+                ("write_json", xvt.pipeline.common.write_json),
+                ("save_job", xvt.job_store.save_job),
+                ("add_artifact", xvt.pipeline.common.add_artifact),
+            )
+        }
+        return stack, mocks
+
+    def _subtitle_job(self, *, audio: bool) -> Path:
+        media = make_lavfi_media(self.root / "input.mp4", audio=audio)
+        output = self.root / "output"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = main(
+                [
+                    "run",
+                    str(media),
+                    "--subtitles",
+                    str(self.subtitles),
+                    "--language",
+                    "en",
+                    "--output",
+                    str(output),
+                ]
+            )
+        self.assertEqual(code, 0)
+        (job_file,) = (output / "jobs").glob("*/job.json")
+        return job_file
+
+    def _transcribe(self):
+        return patch(
+            "xvt.pipeline.transcription.local.transcribe_audio",
+            return_value=Transcript("en", "mlx", (Word("Hello.", 200, 1500, 0.9),)),
+        )
+
+    def test_control_with_audio_writes_through_the_patched_names(self) -> None:
+        job_file = self._subtitle_job(audio=True)
+        stack, mocks = self._writes()
+        with stack, self._transcribe():
+            rebuild_source(job_file, strategy="asr")
+
+        for name, mock in mocks.items():
+            with self.subTest(name=name):
+                self.assertGreater(mock.call_count, 0)
+
+    def test_local_silent_source_is_rejected_before_any_write(self) -> None:
+        """红先：此前它摘登记、改 config、save_job 之后才在 normalize 被拒。"""
+
+        job_file = self._subtitle_job(audio=False)
+        job_bytes = job_file.read_bytes()
+        stack, mocks = self._writes()
+        with stack, self._transcribe() as transcribe:
+            with self.assertRaises(UserInputError) as raised:
+                rebuild_source(job_file, strategy="asr")
+
+        self.assertIn(_SILENT_REBUILD, str(raised.exception))
+        self.assertIn(str(self.root / "input.mp4"), str(raised.exception))
+        transcribe.assert_not_called()
+        for name, mock in mocks.items():
+            with self.subTest(name=name):
+                self.assertEqual(mock.call_count, 0)
+        self.assertEqual(job_file.read_bytes(), job_bytes)
+        job = load_job(job_file)
+        self.assertIsNotNone(valid_artifact_path(job, "source_cues"))
+        self.assertNotIn("source_rebuild_requested", job.config)
+
+    def test_remote_reusable_silent_media_is_rejected_before_any_write(self) -> None:
+        silent = make_lavfi_media(self.root / "silent.mp4", audio=False)
+        job = create_job(
+            "https://media.example.com/watch/silent",
+            self.root,
+            {"engine": "mlx", "source_language": "en", "source_strategy": "auto"},
+        )
+        (get_job_file(job).parent / "artifacts").mkdir()
+        downloaded = get_job_file(job).parent / "input" / "vid1.mp4"
+        downloaded.parent.mkdir(parents=True)
+        downloaded.write_bytes(silent.read_bytes())
+        job.artifacts.append(
+            Artifact("downloaded_media", str(downloaded), file_checksum(downloaded))
+        )
+        job_file = save_job(job)
+        job_bytes = job_file.read_bytes()
+        stack, mocks = self._writes()
+        with (
+            stack,
+            self._transcribe() as transcribe,
+            patch("xvt.pipeline.transcription.remote.inspect_remote") as inspect,
+            patch("xvt.pipeline.transcription.remote.download_remote_media") as download,
+        ):
+            with self.assertRaises(UserInputError) as raised:
+                rebuild_source(job_file, strategy="asr")
+
+        self.assertIn(_SILENT_REBUILD, str(raised.exception))
+        self.assertIn(str(downloaded), str(raised.exception))
+        for unexpected in (transcribe, inspect, download):
+            unexpected.assert_not_called()
+        for name, mock in mocks.items():
+            with self.subTest(name=name):
+                self.assertEqual(mock.call_count, 0)
+        self.assertEqual(job_file.read_bytes(), job_bytes)
+
+    def test_old_rebuild_failure_is_rejected_and_cli_stops_recommending_rebuild(self) -> None:
+        """红先：旧版本留下的②再跑 rebuild-source，CLI 打印的恢复建议不再是它自己。
+
+        旧流程真跑造出 Job：把提前拒绝换成空操作（``create=True``：旧代码上没有这个名字）。
+        """
+
+        job_file = self._subtitle_job(audio=False)
+        with (
+            patch("xvt.pipeline.transcription.resume._reject_silent_rebuild", create=True),
+            self._transcribe(),
+            self.assertRaises(UserInputError),
+        ):
+            rebuild_source(job_file, strategy="asr")
+        job = load_job(job_file)
+        self.assertIs(job.config.get("source_rebuild_requested"), True)
+        self.assertIs(job.stages[StageName.NORMALIZE_AUDIO].status, StageStatus.FAILED)
+        job_bytes = job_file.read_bytes()
+
+        stack, mocks = self._writes()
+        output = io.StringIO()
+        with stack, self._transcribe(), redirect_stdout(output), redirect_stderr(output):
+            code = main(["rebuild-source", str(job_file), "--strategy", "asr"])
+
+        self.assertEqual(code, 2)
+        printed = output.getvalue()
+        self.assertIn(_SILENT_REBUILD, printed)
+        self.assertIn(_SILENT_STATUS, printed)
+        self.assertNotIn("xvt rebuild-source", printed)
+        for name, mock in mocks.items():
+            with self.subTest(name=name):
+                self.assertEqual(mock.call_count, 0)
+        self.assertEqual(job_file.read_bytes(), job_bytes)
+        plan = build_recovery_plan(job_file)
+        self.assertEqual(plan.category, "manual_fix")
+        self.assertIn(_SILENT_STATUS, plan.reason)
+        self.assertIsNone(plan.primary_command)
+
+    def test_valid_normalized_audio_checkpoint_is_not_rejected(self) -> None:
+        """L2：``media_info`` 失效、``normalized_audio`` 有效、源已无声时沿用 checkpoint，不拦。
+
+        判断条件若复用本地的 ``has_checkpoint``（它把 ``media_info`` 也算进去）就会误拒。
+        """
+
+        media = make_lavfi_media(self.root / "input.mp4", audio=False)
+        job = create_job(
+            str(media),
+            self.root / "output",
+            {"engine": "mlx", "source_language": "en", "source_strategy": "auto"},
+        )
+        artifacts = get_job_file(job).parent / "artifacts"
+        artifacts.mkdir()
+        media_json = artifacts / "media.json"
+        media_json.write_text(json.dumps(asdict(self._audible_media_info(media))))
+        job.artifacts.append(Artifact("media_info", str(media_json), file_checksum(media_json)))
+        media_json.write_text("{}", encoding="utf-8")  # checksum 失效
+        audio = artifacts / "audio.wav"
+        audio.write_bytes(b"normalized")
+        job.artifacts.append(Artifact("normalized_audio", str(audio), file_checksum(audio)))
+        job_file = save_job(job)
+        self.assertIsNone(valid_artifact_path(job, "media_info"))
+
+        with self._transcribe() as transcribe:
+            result = rebuild_source(job_file, strategy="asr")
+
+        transcribe.assert_called_once()
+        self.assertTrue(result.source_cues_path.is_file())
+
+    @staticmethod
+    def _audible_media_info(media: Path) -> MediaInfo:
+        return MediaInfo(str(media), 2_000, 5, "mp4", 320, 240, 25.0, "mpeg4", "aac", True, True)

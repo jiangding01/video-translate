@@ -687,7 +687,7 @@ uv run --no-sync xvt run "https://www.youtube.com/watch?v=VIDEO_ID" \
 
 **下载到无声视频会 fail closed（E16）**：无 Cookie / 非 YouTube 的直接下载完成后，若 ffprobe 显示没有音轨、而 yt-dlp 的格式清单里确有音频格式（常见成因：格式清单没有标注编码，yt-dlp 合并时丢弃了音轨），XVT 会删掉这次下载的文件，以退出码 3 失败，文案以 `[source-audio-missing]` 开头并说明根因。重试不会变好（同一份清单、同一版 yt-dlp，结果是确定的），`status` 归为 `manual_fix` 且不给命令，`continue` 在重新下载之前就拒绝。出口：手动下载带音轨的视频，用本地文件新建 `run`；已有字幕时加 `--subtitles`。**升级 yt-dlp 之后仍需新建 Job**——旧 Job 不会被自动重试。远程视频本身无声、或预检失败无从判断时不拦。
 
-**本地无声视频需要转写时同样会被拒绝**：规范化音频之前发现源媒体没有音轨，XVT 以退出码 2 失败并说明根因（拒绝前会现场重新探测一次，换上带音轨的文件后可直接 `resume` / `continue`）。出口：没提供过源字幕，新建 Job 并加 `--subtitles`；已提供源字幕却要求 `--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`，去掉这些选项、保留源字幕原时间轴。
+**无声视频需要转写时同样会被拒绝**：规范化音频之前发现源媒体没有音轨（本地文件，或下载闸门没拦下的远程无声视频），XVT 以退出码 2 失败，报错点名实际需要音频的选项（`rebuild-source --strategy asr` / `--source-strategy asr` / `--align-subtitles`，或普通转写）并给出出口。出口一律是**新建 Job**：没提供过源字幕就加 `--subtitles`；提供过源字幕，就提供同一份字幕、去掉需要音频的选项（`--source-strategy` 用 auto 或 subtitles），保留源字幕原时间轴；远程 Job 还可以改用平台字幕，或手动下载带音轨的视频改用本地文件。之后 `status` 归为 `manual_fix`，原因写明「源媒体没有音轨（路径），当前 Job 无法生成源时间轴」加同一段出口，不推荐任何命令（旧版本留下的这类 Job 同样识别得到）；`batch-continue` 汇总里的恢复建议同样带上这个根因。不建议在原路径换上带音轨的文件后 `continue`：`continue` 不刷新已记录的媒体信息，会带着旧文件的时长与画幅跑完。
 
 普通运行无需额外参数即可在终端看到阶段进度。阶段切换会立即显示，下载、faster-whisper 转写和烧录会显示百分比、速度或剩余时间，MLX Whisper 会显示已运行时长，翻译会显示当前批次。进度写入 stderr，最终 Job 和产物路径仍写入 stdout，现有脚本可以继续读取路径。
 
@@ -968,7 +968,7 @@ uv run --no-sync xvt rebuild-source "/path/to/job.json" \
   --proxy "http://127.0.0.1:7890"
 ```
 
-这是 advanced 原子命令，`continue` 不会自动执行。它优先复用校验通过的词级转写、规范化音频和本地或已下载媒体；只有远程 Job 缺少这些可复用内容时，才按显式 Cookie/代理重新获取。命令持久化 ASR 策略与修复意图并关闭对齐，失效旧候选 QA、source cue、选择、重分段及全部下游产物，但保留 Job 内 checksum 有效的输入译文副本，以便原始外部译文文件已移动时仍可按新时间轴重新映射。**保留不等于还能用**：新的源时间轴可能与那份译文完全对不上，命令收尾会当场判定并说明——对不上时它不再提示 `xvt continue`（那条命令必然失败），而是给出 `xvt import-translation JOB <对齐新时间轴的译文> --target-language ...`，`xvt status` 同步归为需要人工处理并给出同一条出口。修复中断后 `status` 会继续给出显式重试命令；成功后端到端 Job 运行 `xvt continue JOB`，旧原子 Job 运行 `xvt translate JOB --target-language ...`。`status` 在三种状态下会建议此命令：非 ASR 源字幕 QA 为 error 且可重建时（首次建议，ASR 自身 QA error、`needs_review` 和译文 QA 不会重复建议重建），以及 `--align-subtitles` 的两种 fail-closed 失败——对齐置信度低于门限、或对齐后字幕 QA 出 error 级问题——此时它是唯一能作用在既有 Job 上的出口。
+这是 advanced 原子命令，`continue` 不会自动执行。它优先复用校验通过的词级转写、规范化音频和本地或已下载媒体；只有远程 Job 缺少这些可复用内容时，才按显式 Cookie/代理重新获取。命令持久化 ASR 策略与修复意图并关闭对齐，失效旧候选 QA、source cue、选择、重分段及全部下游产物，但保留 Job 内 checksum 有效的输入译文副本，以便原始外部译文文件已移动时仍可按新时间轴重新映射。**保留不等于还能用**：新的源时间轴可能与那份译文完全对不上，命令收尾会当场判定并说明——对不上时它不再提示 `xvt continue`（那条命令必然失败），而是给出 `xvt import-translation JOB <对齐新时间轴的译文> --target-language ...`，`xvt status` 同步归为需要人工处理并给出同一条出口。修复中断后 `status` 会继续给出显式重试命令；源媒体没有音轨、又没有可复用的词级转写或规范化音频时（远程 Job 指已下载的可复用媒体没有音轨；没有可复用媒体时照旧重新下载），命令在改动 Job 之前就以退出码 2 拒绝（「本次未改动 Job」），此时只能新建 Job，见上文「无声视频需要转写时同样会被拒绝」；成功后端到端 Job 运行 `xvt continue JOB`，旧原子 Job 运行 `xvt translate JOB --target-language ...`。`status` 在三种状态下会建议此命令：非 ASR 源字幕 QA 为 error 且可重建时（首次建议，ASR 自身 QA error、`needs_review` 和译文 QA 不会重复建议重建），以及 `--align-subtitles` 的两种 fail-closed 失败——对齐置信度低于门限、或对齐后字幕 QA 出 error 级问题——此时它是唯一能作用在既有 Job 上的出口。
 
 ### 8. 生成短片段预览
 
