@@ -23,11 +23,17 @@ from xvt.job_store import get_job_directory, get_job_file, load_job, save_job, u
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Cue, Job, StageName, StageStatus
 from xvt.pipeline.common import (
+    LOCAL_SOURCE_IDENTITY_KEY,
     add_artifact,
     error_category,
     load_cues,
+    local_source_identity_record,
+    local_source_stat,
+    rebind_local_source_identity,
+    registered_local_source_identity,
     set_stage,
     source_revisions_at_risk,
+    transcription_source_media_check,
     write_json,
 )
 from xvt.pipeline.transcription.local import (
@@ -210,6 +216,12 @@ def _finish_resumed_source(
 
 def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> Job:
     job = load_job(job_file)
+    # 本地源媒体被原位换成内容不同的文件：resume 显式重做转写腿，必然消费源文件，命中即
+    # 拒绝，不看剩余步骤；除身份 path 外还核对 job.input（转写腿读的是它）。在任何写盘
+    # 之前，Job 不改。
+    source_check = transcription_source_media_check(job)
+    if source_check.reason is not None:
+        raise UserInputError(source_check.reason)
     # T7：源 cue 丢失 / 失效而登记的是源侧修订之后的版本时，下面任何一条分支的重新生成
     # 都会静默回退修订（register_source_cues 按 T1 失效完整下游）。在分支之前、任何
     # set_stage 之前拒绝，Job 不改。rebuild-source 调本函数之前已摘掉 source_cues 登记与
@@ -220,6 +232,8 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
             f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
             f"{shlex.quote(str(get_job_file(job)))}，再重新运行 resume。"
         )
+    # 全部拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用上面那次哈希。
+    rebind_local_source_identity(job, source_check)
     if job.config.get("input_kind") == "subtitle":
         cues_path = valid_artifact_path(job, "source_cues")
         if cues_path:
@@ -436,6 +450,11 @@ def rebuild_source(
         raise ValueError("job file path does not match the Job's persisted identity")
     if job.config.get("input_kind") == "subtitle":
         raise ValueError("source rebuild requires media input; subtitle-only jobs are unsupported")
+    # 本地源媒体被换成内容不同的文件时统一拒绝：旧 Job 里的导入译文、用户意图记录与源字幕
+    # 配置都属于原文件，不在旧 Job 上半换半留。排在无声拒绝之前、任何写盘之前。
+    source_check = transcription_source_media_check(job)
+    if source_check.reason is not None:
+        raise UserInputError(source_check.reason)
 
     engine = str(job.config.get("engine", DEFAULT_ENGINE))
     if engine not in {"mlx", "faster"}:
@@ -474,6 +493,8 @@ def rebuild_source(
             reusable_remote_media_info = probe_media(reusable_remote_media)
             if not reusable_remote_media_info.has_audio:
                 _reject_silent_rebuild(reusable_remote_media)
+    probed: MediaInfo | None = None
+    stat_before_probe: dict[str, int] | None = None
     if not is_remote:
         source = Path(job.input).expanduser()
         has_checkpoint = media_info is not None and (
@@ -482,14 +503,27 @@ def rebuild_source(
         if not source.is_file() and not has_checkpoint:
             raise ValueError("source rebuild requires an available local media file")
         if source.is_file() and not has_checkpoint:
+            # 第一次 stat 取在探测之前：给旧 Job 补登身份时，探测与哈希都落在两次 stat 之间。
+            stat_before_probe = local_source_stat(source)
             probed = probe_media(source)
             # 判断条件刻意不复用 has_checkpoint：它把 media_info 也算进去，而「media_info
             # 失效、normalized_audio 有效」时沿用 checkpoint 不需要音频，不应拒绝。
             if not probed.has_audio and word_transcript is None and normalized_audio is None:
                 _reject_silent_rebuild(source)
-            media_info = get_job_directory(job) / "artifacts" / "media.json"
-            write_json(media_info, asdict(probed))
-            add_artifact(job, "media_info", media_info, event_sink)
+
+    # 全部拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用入口那次哈希。
+    rebind_local_source_identity(job, source_check)
+    if probed is not None:
+        # 重新探测、写 media.json 时同样登记身份，与 media_info 同一次 save_job 落盘。已有
+        # 身份时入口判定已证明内容与它相同（上面那次重新绑定已更新元数据），不重复整读；
+        # 旧 Job 第一次走这条路时在这里补上身份。
+        if registered_local_source_identity(job) is None:
+            job.config[LOCAL_SOURCE_IDENTITY_KEY] = local_source_identity_record(
+                Path(job.input).expanduser(), stat_before=stat_before_probe
+            )
+        media_info = get_job_directory(job) / "artifacts" / "media.json"
+        write_json(media_info, asdict(probed))
+        add_artifact(job, "media_info", media_info, event_sink)
 
     invalidated_kinds = downstream_of(ArtifactKind.SOURCE_CUES) | {
         ArtifactKind.ALIGNED_SUBTITLE_QA,
