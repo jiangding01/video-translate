@@ -53,6 +53,8 @@
 - `bilingual_ass`：已经在 `plan_advance_steps` 的译文满足度判定内（登记过就必须有效），失效时条目的恢复分类根本不是 `complete`，直接落到 `continue`，由 `render` 零 API 成本重建。
 - `source_srt`：不在 `plan_advance_steps` 判定内，但在纯转写批次上就是交付物，条目落到 `continue` 由 `resume_job` 真正重建，不得当作「非目标产物」放行。
 
+**本地源文件被换成内容不同的文件**时：complete 条目照旧复用，原因带注；其余条目随 `status` 改判的 `manual_fix` 标成 failed，`recovery_plan.reason` 带根因。每个条目在持有 job 锁之后、分类之前会重新绑定一次身份元数据。详见「[本地源媒体身份](#本地源媒体身份)」。
+
 ### 输出与退出码
 
 - 普通模式下 `batch` / `batch-continue` 会逐条打印需要处理的条目及其恢复命令。数据取自**已持久化的 `recovery_plan`**，不重算。
@@ -286,18 +288,30 @@
 - `add_artifact` 写后立即哈希登记。
 - 所有**已登记 artifact** 的有效性（`verify_artifact` / `valid_artifact_path`）只认内容 checksum，元数据不参与。
 
-### 一处已知例外：烧录派生指纹里的源媒体身份
+元数据起「证实」作用的已知例外有两处，下面两节分别记录。
+
+### 已知例外之一：烧录派生指纹里的源媒体身份
 
 本地源媒体在 `_burn_fingerprint` 里的身份是 `{path, size, mtime_ns}`，不是内容 checksum（刻意如此：`status` 不为每次查询哈希整个视频文件，见下文「status 的成本边界」）。该指纹又是 `_burn_satisfied` 的放行条件之一，所以这里的 size+mtime **确实起了「证实」作用**：把源媒体换成一个 size 与 mtime 都相同的不同文件，`_burn_satisfied` 仍判烧录已完成，不触发重烧。
 
 如实记录而不是承诺更强的口径。接受它的理由：
 
 - 命中需要外部写入者精确伪造 size 与 mtime（`cp -p` / `rsync -a` 只在**同一份内容**上保留 mtime，不构成命中）。
-- 源媒体是用户自己的输入文件，不是 Job 登记的产物；它的 checksum 从未被登记过，没有可比对的基线。
+- 源媒体是用户自己的输入文件，不是 Job 登记的产物，烧录指纹本身不含它的内容 checksum。本地媒体 Job 现在另有一份 `local_source_identity` 记着 `run` 时的内容 SHA-256（见「[本地源媒体身份](#本地源媒体身份)」），烧录满足度不消费它，但它排在前面：转写源被换成内容不同的文件时，`status` 先改判、`continue` 先拒绝，走不到这里。还会落到本例外的只有身份判定覆盖不到的情形：没有身份的旧 Job 同 size 替换，以及 `--burn-media` 指定的另一份媒体被原位替换。
 - v2 proof 里存有实际源媒体内容 checksum，`relink-burned-output` 写入前会重算并比对，这条路径不受影响。
 - 需要确证时，用户可以显式 `xvt burn` / `continue` 重烧。
 
 **不要再把 `touch` 源媒体当作「让指纹失效」的手段**（本文此前如此推荐，已不成立）：元数据漂移现在走下面的内容 checksum 回退，内容没变就不判失效。要强制重烧请直接运行 `xvt burn JOB` / `xvt continue JOB`。
+
+### 已知例外之二：本地源媒体身份的快路径
+
+`local_source_media_check`（见「[本地源媒体身份](#本地源媒体身份)」）在身份登记的 `size`、`mtime_ns`、`ctime_ns`、`ino` **四项全同**时判源文件未变化，不哈希。这是元数据起「证实」作用的第二处，经用户批准（[方案「需要你决定的事」第 1 条](LOCAL_SOURCE_IDENTITY_PLAN.md#需要你决定的事第二轮-m8-补全)）。它比上一处强得多：
+
+- `touch` / `utime` 能伪造 mtime，伪造不了 ctime：POSIX 规定任何写入、改名覆盖、元数据修改都会把 ctime 推到当前时间。四项全同，就意味着登记之后这个 inode 没被写过、也没被换掉。要命中得有 root 权限或者改系统时钟。
+- 强度与文件系统有关：APFS 上已实测（凡是 ino 变化的操作 ctime 必然一起变）；ext4 按 POSIX 推断，CI 的 Linux 侧由先验用例实测；FAT 上退化为「size + 2 秒粒度的 mtime + 改名才变的 ino」（已实测），仍不弱于上一处；exFAT、SMB 等网络盘未实测，存疑。
+- 失效的后果是退回与上一处同等的强度，不比改动前更差。
+
+不用快路径的代价是 `status` 每次都整读源视频；`status` 完全不做源检查则会推荐一条必然被拒的 `continue`。两者都不可取。
 
 ### 指纹不匹配时的源媒体内容 checksum 回退
 
@@ -364,7 +378,7 @@
 需要转写（或对齐、重建时间轴）的 Job，在 `_normalize_audio` 调用 ffmpeg 之前，由 `transcription/local._reject_silent_source` 判定源媒体有没有音轨；`_normalize_audio_and_transcribe` 与 legacy 的 `remote._process_acquired_media` 两个调用方都显式传入 `media_info`（keyword-only、无默认值）。
 
 - **触发条件**：调用方手里的 `media_info` 与这份 source 同源（`path == str(source)`），且不是 `media_info_from_remote_metadata` 合成的 `format_name="remote"`，且 `has_audio` 为假。不同源或没有 media_info 时不额外探测，照旧交给 ffmpeg——不需要下载视频的远程 Job 之后被原子 `burn` 补下了 `source_video`，`media.json` 不会刷新，不加同源条件会对有音轨的源误报。
-- **拒绝前现场复核**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件，所以拒绝前 `probe_media(source)` 再探测一次；复核有音轨就照常规范化，复核仍无音轨才抛 `UserInputError`（退出码 2），不调用 ffmpeg。复核本身失败（`OSError` / `RuntimeError` / `ValueError`）说明不了「没有音轨」，不拦，交给 ffmpeg（即改动前的行为）。复核只读，不刷新 `media.json`：原位换上带音轨的文件后 `continue` 虽能越过这里，`media.json` 记的却仍是旧文件的时长与画幅（见下节已知残留），所以任何出口文案都不推荐原位换文件。
+- **拒绝前现场复核**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件，所以拒绝前 `probe_media(source)` 再探测一次；复核有音轨就照常规范化，复核仍无音轨才抛 `UserInputError`（退出码 2），不调用 ffmpeg。复核本身失败（`OSError` / `RuntimeError` / `ValueError`）说明不了「没有音轨」，不拦，交给 ffmpeg（即改动前的行为）。复核只读，不刷新 `media.json`。登记了本地源身份的 Job 原位换文件后，在 `continue` / `resume` / `rebuild-source` 入口就被身份判定拒绝（见「[本地源媒体身份](#本地源媒体身份)」），走不到这里；没有身份的旧 Job 换成大小不同的文件，也会被 `media_info` 的 size 证伪拦下。所以复核只在「没有身份的旧 Job、换成大小完全相同的文件」时才走得到，这时 `continue` 虽能越过这里，`media.json` 记的却仍是旧文件的时长与画幅（旧 Job 只能按 size 证伪，是已登记的残留）。任何出口文案都不推荐原位换文件，出口一律是新建 Job。
 - **出口文案**：`源媒体没有音轨，无法转写：{source}；` 加 `pipeline.common.silent_source_exit_hint(job)`。这个纯函数只读 `job.config` 与 `job.input`，按顺序取第一条命中的规则，点名实际生效的选项：`source_rebuild_requested` 为真 → 点名 `rebuild-source --strategy asr`（**不**点名 `--source-strategy asr`，那是 `rebuild-source` 自己写进去的），有 `subtitles` 时「新建 Job，提供同一份源字幕，不做 ASR 重建」，否则「新建 Job 并提供源字幕」；`source_strategy == asr` → 新建 Job 并提供 `--subtitles`，`--source-strategy` 用 auto 或 subtitles；`align_subtitles` 为真 → 新建 Job，提供同一份源字幕、去掉 `--align-subtitles`；有 `subtitles`（防御性兜底，现有路径到不了）→ 新建 Job 并加 `--source-strategy subtitles`；其余 → 新建 Job 并提供 `--subtitles`。远程 Job 再追加两句：`--subtitles` 不能与 `--youtube-subtitles` 同用、平台有字幕时可改用平台字幕；站点其实有音频时可手动下载带音轨的视频、改用本地文件。出口一律是新建 Job：已有 Job 上没有命令能把 `source_strategy` / `align_subtitles` / `source_rebuild_requested` 改回去。`status` 的无声失败分支（下节）逐字复用同一个函数。
 - **失败归属**：`NORMALIZE_AUDIO` 记 FAILED，`error_category=invalid_input`，沿用既有失败事件。`status` 归 `manual_fix`（下节）。
 
@@ -385,7 +399,7 @@
 
 **`rebuild-source` 在改动 Job 之前拒绝无声源**：没有任何转写 checkpoint（`word_transcript` 与 `normalized_audio` 都不有效）时，ASR 必然需要音频。本地在现场探测 `job.input` 之后、写 `media.json` 之前，远程在探测可复用的下载文件之后，`has_audio` 为假即抛 `UserInputError`（退出码 2）：「源媒体没有音轨，无法用 ASR 重建源时间轴：{source}；本次未改动 Job。」此时不写 `media.json`、不摘登记、不改 config、不发事件、不 `save_job`。有转写 checkpoint 时不拦：沿用 checkpoint 不需要音频（本地判断刻意不复用把 `media_info` 也算进去的 `has_checkpoint`，「`media_info` 失效、`normalized_audio` 有效」照常成功）。远程 Job 没有可复用的下载文件时不拦，照旧重新下载。旧版本留下的「重建后无声失败」Job 再跑 `rebuild-source` 会被同一句拒绝，随后打印的恢复建议来自上面的无声分支，导向新建 Job。
 
-**已知残留**（详见 [方案「不做的事」](E16_STATUS_SILENT_SOURCE_PLAN.md#不做的事)）：① 本地 Job 原位换源文件后 `continue` / `resume` 不刷新 `media.json`，会带着旧的时长与画幅跑完（早于本方案存在，触及约束 1 / 4，另行立项；出口文案因此不推荐这条路径）；② 源字幕 QA 有 error 时推荐 `rebuild-source` 的分支用的 `_source_can_be_rebuilt` 不看音轨，理论上可能对无声源推荐它（`rebuild-source` 现在会不改 Job 直接拒绝，危害小；实测未找到触发路径）；③「合成 `media_info` + `xvt resume`」这条窄路径不被识别，落回原有行为（推断）；④ 远程 Job 没有可复用的下载文件时，`rebuild-source` 仍会先改 Job、重新下载，再在 normalize 失败（之后 `status` 给出的出口是对的）。PR-b 登记的四条残留（远程无声下载被推荐 `continue`、带字幕的 `rebuild-source` 遇无声源被反复推荐 `rebuild-source`、本地无声失败原因不点名、`--source-strategy asr` 两步才到出口）已由本节处理。
+**已知残留**（详见 [方案「不做的事」](E16_STATUS_SILENT_SOURCE_PLAN.md#不做的事)）：① ~~本地 Job 原位换源文件后 `continue` / `resume` 不刷新 `media.json`，会带着旧的时长与画幅跑完~~——已由「[本地源媒体身份](#本地源媒体身份)」处理（[方案](LOCAL_SOURCE_IDENTITY_PLAN.md) PR1）：换源后还有工作要做的 `continue` 与 `resume` / `rebuild-source` 一律拒绝，出口是新建 Job；原子命令的入口门待 PR2；② 源字幕 QA 有 error 时推荐 `rebuild-source` 的分支用的 `_source_can_be_rebuilt` 不看音轨，理论上可能对无声源推荐它（`rebuild-source` 现在会不改 Job 直接拒绝，危害小；实测未找到触发路径）；③「合成 `media_info` + `xvt resume`」这条窄路径不被识别，落回原有行为（推断）；④ 远程 Job 没有可复用的下载文件时，`rebuild-source` 仍会先改 Job、重新下载，再在 normalize 失败（之后 `status` 给出的出口是对的）。PR-b 登记的四条残留（远程无声下载被推荐 `continue`、带字幕的 `rebuild-source` 遇无声源被反复推荐 `rebuild-source`、本地无声失败原因不点名、`--source-strategy asr` 两步才到出口）已由本节处理。
 
 ## 源媒体搬家后的路径重指
 
@@ -408,7 +422,7 @@
 
 ### 写入面与事件
 
-只写 `config.workflow.burn_media` 一个字段。不重烧、不碰 artifact 登记、不改 stage，因此**刻意不发 artifact 事件**——`relink-burned-output` 发 `artifact_invalidated` / `artifact_created` 是因为它真的改写了 `burned_video` 的登记路径，这条命令借用那两个事件会谎报产物变动。改动落在 `job.json`（恢复依据本身），JSONL 模式下由 `cli_completed` 的 `media` 字段带出新路径。候选已经是当前生效媒体时直接返回，不写盘。
+写 `config.workflow.burn_media`，以及在搬的就是转写源时同步 `config.local_source_identity`（三种情况见「[本地源媒体身份](#relink-source-media-同步身份)」），除此之外什么都不写。不重烧、不碰 artifact 登记、不改 stage，因此**刻意不发 artifact 事件**——`relink-burned-output` 发 `artifact_invalidated` / `artifact_created` 是因为它真的改写了 `burned_video` 的登记路径，这条命令借用那两个事件会谎报产物变动。改动落在 `job.json`（恢复依据本身），JSONL 模式下由 `cli_completed` 的 `media` 字段带出新路径。候选已经是当前生效媒体时直接返回，不写盘。
 
 ### 刻意的边界
 
@@ -416,6 +430,98 @@
 - **`burn_media` 原本为 `None` 的 Job 照写**（媒体来自 `job.input` 的常见情形）。代价如实记录：`_burn_media_value` 是 `config.burn_media or job.input`，写入后 `burn_media` 覆盖 `job.input` 成为烧录与 QA 的媒体来源。可观察到的差异有两处，都只在后续**重跑翻译链路**时出现：`pipeline.common.translation_qa_context` 对有 `burn_media` 的 Job 改为 `probe_media(burn_media)`（而不是读 `media_info` artifact），因此布局 QA 多一次 ffprobe，且媒体若再次移走会直接探测失败而不是回落到 `media_info`；`paths.py` 的覆盖保护里，`job.input` 一直在 `_user_input_paths` 中无条件受保护，而 `burn_media` 只在它是本次烧录/预览实际使用的媒体时经 `media_path` 受保护（这一条与 `run --burn-media` 的既有行为一致，不是本命令引入的）。
 - **存量 v2 proof（缺可选字段 `source_media_identity`）仍放行**：授权依据是 v2 的必需字段 `source_media_checksum`，匹配即证明是同一份媒体，写入是正确的。零重烧是回退判定的性质、不是本命令的承诺——缺身份字段时回退拿不到授权，Job 落到 `burn` 重烧一次（新 proof 随即补上该字段）。拒绝它才是把用户推回手改 `job.json` 的死角。
 - **远程 Job 不支持**：媒体是 Job 内登记的下载产物（`source_video`），它在指纹里的身份本就是内容 checksum、不含路径，「搬家」这个概念不适用；把 `burn_media` 指到一个本地路径还会把媒体身份从「内容 checksum」口径换成 `{path, size, mtime_ns}` 口径，指纹必然漂移、反而逼出一次重烧。下载产物自身缺失时 `continue` 能重新获取，那是真出口。
+
+## 本地源媒体身份
+
+[方案](LOCAL_SOURCE_IDENTITY_PLAN.md)（PR1 已实施，PR2 待做）。此前本地 Job 与它的源文件之间没有任何身份绑定：用户在原路径把源文件换成另一个文件后，Job 照样沿用旧 `media.json` 与由旧文件派生的 checkpoint，按旧时长与画幅跑 QA、把旧时间轴配到新视频上，甚至报完成（触及约束 1 / 4）。现在本地 Job 登记一份源身份，换源之后凡是还会消费源或派生状态的入口都 fail closed，`status` 如实报告，已经完成的 Job 不被改判失败。
+
+**出口一律是新建 Job**：在原 Job 里「接受新文件、重来」要失效几乎全部产物再重跑 ASR 与付费翻译，结果与新建 Job 等价，却要维护一套半换半留的状态机。
+
+### 登记
+
+- **谁登记**：本地媒体 Job（`job.input` 不是 URL，`input_kind != "subtitle"`）。`run` 首次探测时写 `job.config["local_source_identity"]`（常量 `LOCAL_SOURCE_IDENTITY_KEY`）：`{path, size, mtime_ns, ctime_ns, ino, sha256}`，与 `media_info` 在同一次 `save_job` 里落盘。远程 Job、纯字幕 Job 不登记。
+- **键名**刻意不叫 `source_media_identity`：那是 v2 proof 里一个 schema 不同的字段。放在 `config` 而不是 `media.json`：后者会让 `MediaInfo(**json)` 直接 TypeError；provider 协议快照不含 `config`，golden 不变。
+- **防 TOCTOU**：第一次 `stat` 取在 `probe_media` **之前**，探测与哈希都落在两次 `stat` 之间（`local_source_identity_record(path, stat_before=…)`），四项不一致即以 `UserInputError` 拒绝：「源文件在登记期间被修改」。
+- **`rebuild-source`**：本地分支重新探测、写 `media.json` 时，已有身份不重复整读（入口判定已证明内容未变），只做下文的重新绑定；没有身份的旧 Job 在这里补登。
+- **代价**：`run` 多整读一遍源文件算 SHA-256。1 GB 文件热缓存下约多 0.33 秒，冷读未测。带 `--subtitles`、不跑规范化的 Job 原本不整读源文件，这是新增的一次。
+
+### 判定：唯一只读谓词 `local_source_media_check`
+
+`pipeline.common.local_source_media_check(job) -> LocalSourceCheck`（`reason`：命中时的原因文案；`path`：被判定的文件；`rebind`：供重新绑定的元数据四项）。严格只读，不写盘、不改 Job。`status`、`continue`、`batch-continue` 共用它，`resume` / `rebuild-source` 经下面的 `transcription_source_media_check` 共用它，不得就地重造。
+
+远程 Job、纯字幕 Job、被判定的文件不是现存文件（缺失由既有逻辑处理）恒判未变化。被判定的文件：登记了身份时是身份里的 `path`，旧 Job 是 `job.input`。
+
+**登记了身份时三段判定**：
+
+1. `size` 与登记值不同：内容必然不同，判**已变化**，不哈希（纯证伪）。
+2. `size`、`mtime_ns`、`ctime_ns`、`ino` 四项都与登记值相同：判**未变化**（快路径，约束 9 的第二处例外，见「[已知例外之二](#已知例外之二本地源媒体身份的快路径)」）。
+3. 其余：算内容 SHA-256 与登记值比对。哈希走 `recovery.file_checksum`，在 `status` 的只读作用域内与烧录指纹回退共用记忆化。文件读不了（`OSError`，例如 `chmod 000`）时无法核验，判**未变化**：`status` 不该因此崩溃，批处理也不该把已完成的条目改判失败。这是 fail open，代价见已知残留。
+
+**旧 Job**（没有身份，或身份缺键、类型不对，int 排除 bool）只做一项纯证伪：checksum 有效的 `media_info` 里 `path == job.input`，`size_bytes` 是正整数且不等于当前 `st_size` 时判已变化，其余判未变化。护栏：workflow 的 `burn_media` 有值、且解析后不等于 `job.input` 时不证伪——本改动之前做过 `relink-source-media` 的旧 Job，`job.input` 上可能是无关文件。ffprobe 的 `format.size` 在实测的 17 种容器上都等于 `st_size`，这条证伪可靠。
+
+**原因文案**：「本地源媒体在 Job 创建后被换成了内容不同的文件：{path}。这个 Job 的时间轴、转写与翻译都来自原文件，不能沿用到新文件上。放回原文件后重新运行 xvt status 查看下一步；要处理新文件，请用它新建 Job。」
+
+**转写腿入口多核一处**：`transcription_source_media_check` 在上面之外，`job.input` 存在且不是身份 `path` 时（例如 relink 到副本、原文件留在原处），把 `job.input` 的内容也与 `sha256` 比对，不同即判已变化。转写腿读的始终是 `job.input`，身份 `path` 改到副本之后它就失去了谓词的保护。`status` 与 `continue` 的门只看身份 `path`：`job.input` 上出现一个与转写无关的文件，不该让完成态 Job 被误判；`continue` 一旦要修转写腿，会经过 `resume_job`，同样被这一道挡住。
+
+### 各入口与判定顺序
+
+- **`status`**：在 `build_recovery_plan` 外层包装（`recovery._with_local_source_check`），写在 `readonly_checksum_scope` 之内。`_build_recovery_plan` 的内部判定顺序一处不动，不抢 relink、导入译文、E16、T7 等分支。命中时：
+  - 内部计划是 `complete`，且没有剩余工作（`workflow_has_pending_work` 为假，或 Job 没有 workflow）：**保持 `complete`，只在原因后加注**「注意：本地源媒体在 Job 创建后被换成了内容不同的文件：{path}。交付物对应原文件；要处理新文件，请用它新建 Job。」交付物对应原文件，目标已经达成；改判失败会违背批处理「不把已达成目标的条目改写成 failed」的原则，让 `batch-continue` 永远返回 6。
+  - 其余（`awaiting_input`、`retryable`、`manual_fix`，以及「`complete` 但转写腿要修」）：**改判 `manual_fix`、不给命令**。原因换成谓词文案；按白名单清空 `primary_command`、`prerequisite_commands`、`alternative_commands`、`input_paths`、`report_paths`、`advance_steps`；`current_stage`、`completed_stages`、`reusable_artifacts` 等状态字段保留，与 T7、无声源等 `manual_fix` 分支一致。烧录 Job 换源后原本是「烧录派生指纹已失效」的 `retryable`，也改为 `manual_fix`。
+  - `status` 保持只读，不重新绑定身份。
+- **`continue`**：在 E16 提前拒绝与 T7 守卫**之前**判定，与「还有没有工作」在同一个只读记忆化作用域里算（烧录 Job 的指纹回退不会再读一遍源文件）。命中且 `workflow_has_pending_work` 为真：任何写盘之前以 `UserInputError`（退出码 2）拒绝，Job 一个字节都不改。命中但没有剩余工作：照旧以 complete 返回，不消费源，与 `status` 的加注同口径。E16 只管远程 Job，本判定只管本地 Job，两者互斥。
+- **`resume`**：入口判定排在 T7 之前，命中即拒绝（退出码 2），不看剩余步骤：它显式重做转写腿，必然消费源文件。
+- **`rebuild-source`**：在「纯字幕 Job 不支持」之后、其余校验与无声源拒绝之前判定，命中即拒绝（退出码 2），不写盘。统一拒绝、不允许在旧 Job 上对新文件重建：旧 Job 里的导入译文、用户意图记录与源字幕配置都属于原文件。
+- **`batch-continue`**：批处理不经 CLI，`continue_workflow` 里的判定是它的保护。条目照 `status` 分类：complete 条目照旧复用（原因带注，与 `degraded` 文案拼在同一个 `reason` 里）；其余换源条目标成 failed，`recovery_plan.reason` 带根因。退出码随之变化：原本等待中的条目改判后按失败计，带 `--fail-on-waiting` 时从 10 变成 6，不带时从 0 变成 6。
+- **原子命令**：本版本尚未设门，见下文「命令入口门之前的空窗」。
+
+「还有没有工作」由 `workflow.py` 的两个唯一判定给出：
+
+- `transcription_leg_needs_repair(job)`：`continue` 是否要先补齐转写腿——`source_cues` 或 `source_srt` 无效，或 `"source_strategy" in job.config` 且 `source_selection_matches` 为假。`continue_workflow` 进入转写腿修复的判断就是调用它，原先就地写的三个条件已删，不留两份。`source_strategy` 守卫不能省：没有 `source_selection` 登记时 `source_selection_matches` 恒为假，缺 `source_strategy` 的旧 Job 会被判成「永远要修」。
+- `workflow_has_pending_work(job, config)`：`plan_advance_steps` 非空，或 `transcription_leg_needs_repair` 为真。`plan_advance_steps` 不管转写腿：已完成的 Job 删掉 `source.srt` 后计划为空，`continue` 却仍要修它，所以只看计划判不出「没有工作」。它**只**给 `status` 的外层包装与 `continue` 的源变化门用，`continue_workflow` 的推进逻辑不用它——否则还有翻译或烧录步骤的 Job 会先进 `resume_job`，重跑源字幕 QA、重写 `source.srt` 并发出事件。
+
+### 重新绑定
+
+`touch`、不带 `-p` 的 `cp`、备份还原、Finder / QuickTime 写 `xattr`、`chmod` 之后，mtime / ctime / ino 会变而内容没变，判定每次都会落到第 3 段整读源文件。唯一的重新绑定函数 `rebind_local_source_identity(job, check)` 在第 3 段判定**内容相同**时，把身份的元数据四项改写为当前值并落盘（`path`、`sha256` 不变）：
+
+- 复用调用方入口那次判定的结果，不再读一遍源文件；改写前再 `stat` 一次，与哈希**之前**那次不一致就放弃（哈希期间文件被动过）。读源遇 `OSError` 静默返回：重新绑定只是省掉下一次哈希。
+- **只在持有 Job 锁、且全部拒绝判定都放行之后调用**，拒绝时 Job 一个字节都不改（E16、T7 拒绝的既有契约）：`continue` 在本判定、E16、T7 都放行之后；`resume` 在 T7 之后；`rebuild-source` 在全部拒绝判定之后、写 `media.json` 之前。
+- **`batch-continue` 是明确例外**：每个条目在持有 job 锁之后、按 `status` 分类之前调用一次，让 complete 条目也回到快路径。它不改变任何拒绝结论（源已换时内容不同，不会写），锁序照旧先 batch 锁、后 job 锁。
+- **`status` 不调用**：元数据变动之后、下一次重新绑定之前，每次 `status` 都整读一遍源文件（见「[status 的成本边界](#status-的成本边界)」）。
+
+### `relink-source-media` 同步身份
+
+`relink-source-media` 搬的是**烧录媒体**（`config.burn_media or job.input`），不一定是转写源：用 `--burn-media X` 的 Job，烧录媒体是另一个文件，盲目同步会把身份写成「X 的路径 + `job.input` 的 sha256」，从此永久误判。所以只在内容校验通过之后，分三种情况：
+
+- **已有身份，且 `sha256` 等于 proof 的 `source_media_checksum`**：搬的就是转写源。把身份的 `path` 与元数据四项改写为新位置的值，`sha256` 不变。
+- **没有身份的旧 Job，且搬家前的烧录媒体就是 `job.input`**：用 proof 的 checksum 为新位置新建身份。这是有内容背书的绑定，不是「首次运行顺手绑定」；不这样做，旧路径上一旦出现大小不同的无关文件，size 证伪就会在那里误报完成态 Job。
+- **其余情况不动身份**：搬的是另一个文件。
+
+写身份前后各 `stat` 一次，不一致以 `UserInputError` 拒绝。proof 的 `source_media_checksum` 与身份的 `sha256` 是同一算法（分块 SHA-256 十六进制）。
+
+### 命令入口门之前的空窗
+
+方案的 PR2（CLI 命令入口门：`_hold_execution_locks` 之后、分派之前统一判定，受限表与豁免表由守卫测试强制表态）**尚未实施**。在它合并之前：
+
+- **全部原子命令都不做源检查**，按旧状态运行：`translate`、`prepare-translation`、`import-translation`、`apply` 及各 `apply-*`、`polish-translation`、`retranslate-cues`、源文修订、`resegment-translation`、`set-max-resolution`、`acknowledge-translation-review`、`burn`、`preview` 等，会按旧画幅、旧时长跑 QA 与渲染，或先付费翻译。
+- **两条组合路径先写盘、再被拒**：`xvt apply --continue` 的 apply 那一半先写盘（走 `_qa_and_render_translation`，按旧 `media_info` 跑 QA 并登记 `bilingual.ass`），之后才进 `continue` 被拒；`continue --acknowledge-*` 先写确认记录，再进 `continue` 被拒。
+- 这些原子命令也不重新绑定身份，所以只跑它们的 Job 元数据变动后会一直走第 3 段哈希。
+
+换源之后请只用 `xvt status` 查看，出口是新建 Job。
+
+### 已知残留
+
+- **不可读源 fail open**：「同 size 替换、且替换后不可读」会漏判。`continue` 的翻译与字幕 QA 步骤不读源文件，漏判时可能先推进（甚至付费翻译），到转写或烧录读文件时才失败。`resume` / `rebuild-source` 对 `job.input` 的额外比对同一口径。
+- **旧的 `--burn-media` Job 不再被 size 证伪**：上面的 relink 护栏（`burn_media` 不等于 `job.input` 时不证伪）在用户一开始就显式 `--burn-media X` 时同样成立，单靠 config 区分不出「relink 搬走的」与「一开始就是另一个文件」。典型是本地纯音频 Job 配视频烧录：没有身份的这类旧 Job，`job.input` 被换成大小不同的文件后不再被证伪。
+- **批处理可能把源读两遍**：`batch-continue` 遇「同 size 换了内容」时，重新绑定判定一次、`status` 分类再判一次，各整读一遍源文件。
+- **旧 Job 只能按 size 证伪**：没有身份的旧 Job 被同 size 替换时判不出来；带 v2 proof 的旧烧录 Job 本可以拿 proof 里的身份做更强的基线，刻意不做。
+- **`--burn-media` 指定的烧录媒体被原位替换**：不在身份覆盖范围内，烧录腿照旧只重烧。
+- **外部 `--subtitles` 文件被原位替换**：同类缺口，不处理。
+- **远程 Job**：站点内容变了又被重新下载的情形不在本方案范围内（推断）。
+- **`rebuild-source` 补登身份的边角**：「`media_info` 失效、`normalized_audio` 有效」时会给当前文件补登身份，同时复用旧文件的音频；只在旧 Job 同 size 替换时可达。
+- **relink 按 proof 建身份的边角**：旧 Job 的源如果在烧录**之前**就被同 size 替换过，按 proof 建的身份绑定的是替换后的内容。
+- **计划为空时 `continue` 的两段工作不在判定里**：`subtitle_qa_failure_guidance` 与 `finalize_acknowledged_subtitle_review`。这类 Job 换源后 `status` 报 `manual_fix`（源已换），`continue` 给出 QA 引导或等待：两边都不推进，只是给的原因不同。
+- **既有不一致（未修）**：源文件没换时，「已完成的 Job 删掉源 SRT」场景 `status` 报 complete，而 `continue` 会去修复转写腿；本地 Job 删掉 `media.json` 和源 SRT 后 `continue` 失败，失败后打印的恢复建议却仍是「complete / verify」。
 
 ## `xvt apply` 统一回填路由
 
@@ -510,5 +616,7 @@ legacy proof、媒体 QA、proof 或 fingerprint 无效的 Job 都不具备重�
 ### status 的成本边界
 
 普通 `status` 不会为 v2 proof 额外计算源媒体内容 checksum；内容 checksum 只在烧录落证、relink 校验，以及**指纹快路径已判不匹配**后的回退判定（见「指纹不匹配时的源媒体内容 checksum 回退」）时计算。后者不削弱这条边界：快路径命中时一次额外的读都没有，而快路径不命中的那条分支本来就要整段重编码。
+
+本地源媒体身份判定（见「[本地源媒体身份](#本地源媒体身份)」）给普通 `status` 加了一次 `stat`；身份的元数据四项全同（快路径）时一次额外的读都没有，`size` 不同时直接判已变化、也不读。只有元数据变了而 size 没变时，`status` 才整读一遍源文件算 SHA-256，与上面的烧录回退共用同一份记忆化，同一次判定内不读两遍。**这条成本是持续的**：`status` 保持只读、不重新绑定身份，所以源文件的元数据一旦变动（`touch`、`chmod`、Finder 或 QuickTime 打开后写 `xattr`、不带 `-p` 的 `cp`、备份还原），之后**每次** `status` 都整读一遍源文件（热缓存下 1 GiB 约 0.36 秒，冷读或网络盘更慢），直到下一次会重新绑定的命令跑过：`continue`、`resume`、`rebuild-source`、`batch-continue`。其余命令（包括全部原子命令）目前都不重新绑定。
 
 `xvt status JOB` 对缺失的已登记烧录成品只做静态资格判断，不额外计算源媒体内容 checksum；符合资格时归类为 `awaiting_input`，优先给出 `relink-burned-output`，并列出显式 `continue` 重烧作为备选。

@@ -8,6 +8,7 @@
 
 ## 日期目录
 
+- [2026-11-29](#2026-11-29)（3 条）
 - [2026-11-28](#2026-11-28)（5 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
@@ -20,6 +21,14 @@
 - [2026-10-17](#2026-10-17)（19 条）
 - [2026-10-11](#2026-10-11)（3 条）
 - [2026-10-04](#2026-10-04)（1 条）
+
+## 2026-11-29
+
+2026-11-29 **E12 PR-b：成品画幅上限可持久化，新命令 `xvt set-max-resolution JOB N|none`。** `run` / `batch` 新增 `--max-resolution N`（必须带 `--burn`），写入 `WorkflowConfig.max_resolution`，None 时 `job.json` 与 batch 文件都省略该键。烧录指纹只在上限非 None 时带 `max_resolution` 键，旧 Job 指纹逐字节不变（审查者用 main 与分支代码分别实算）；设置或改变上限会触发重烧。渲染腿、烧录腿与 H1 复用判定一律按成品有效画幅；`translation_source_media` 是源画幅的唯一取法，已 re-export 并由 `WorkflowReusesPipelineHelpersTest` 按对象身份钉住，PR-a 的互斥检查已删除。原子 `burn` / `preview` 省略时沿用持久化值，没有「单次清除」，只能 `set-max-resolution JOB none`。`set-max-resolution` 只写一个字段、只适用 `burn=True` 的 workflow Job，成品画幅不变不写入并如实提示，取不到源画幅退出码 2；写入后 `continue` 重测重烧，遇 review 停下（`status` 报 `manual_fix`），用 `continue --acknowledge-subtitle-review` 确认。**回滚注意**：设过上限的 batch 文件旧代码加载会 `TypeError`，需手工删 `workflow.max_resolution` 键。已知：码率按高度选、竖屏偏高（既有行为）；下载侧上限是第二期。`/check` 两轮通过；14 个变异杀 12、2 个等价；e2e 的 `qa-translated.json` 与成品都是 1280×720。见 [方案](docs/MAX_RESOLUTION_PLAN.md)、[恢复契约](docs/RECOVERY.md#成品画幅上限max-resolution与-set-max-resolution)。
+
+2026-11-29 **E12 PR-a：原子 `burn` / `preview` 新增 `--max-resolution N`（成品短边上限）。** N 为 144–4320 的偶数，否则退出码 2；只缩小、等比、只限成品，下载仍按原画。`render.effective_dimensions` 是有效画幅的唯一口径，布局 QA、ASS、码率、媒体 QA 都按它算，滤镜链先 `scale=W:H` 再 `ass`；缩放时媒体 QA 文案为 `output dimensions differ from expected output dimensions`。工作流烧录腿零变化，`persist_workflow_qa` 与 `max_resolution` 在入口互斥 fail closed。**已知限制**：缩放后画幅上的 review 级布局问题直接拒绝、无确认入口（确认绑定画幅，已确认的 Job 缩放必被拒）；端到端 Job 上得到的是导出副本，`burned_video` 改指、Job 回 `retryable`，`continue` 重烧原画；省略 `--output` 会覆写全尺寸 `burned.mp4`（README 提示，不进共享 help）。不改 schema，协议快照零 diff。两轮 `/check` 通过；红先只能得到 `TypeError`，改用 12 个定点变异（审查者另做 8 个）全部 `AssertionError` 变红；e2e 3840×2160 加上限 720 得 1280×720、字号 22。见 [方案](docs/MAX_RESOLUTION_PLAN.md)、[验收发现 E12](docs/REVIEW_FINDINGS_2026_11_01.md)。
+
+2026-11-29 **T2：原子 `xvt burn` 省略参数时沿用 Job 持久化的媒体、字体与编码，与 `preview` 同口径。** 此前 `run --burn --target-font X` 之后再跑 `xvt burn JOB` 会把字体改回默认；`relink-source-media` 之后不带 `--media` 的 burn 一定找不到源媒体；持久化了 `burn_media` 的纯音频 Job 仍必须传 `--media`。现在两条命令共用 `_atomic_render_settings`：省略的媒体、字体、编码沿用持久化目标，显式参数覆盖；**输出不沿用**，省略 `--output` 仍写 `artifacts/burned.mp4`；原子 burn 仍不签发 v2 proof。`--help` 里 preview 与 burn 的四个参数补了回退说明，`--software` 共享文案改成对所有命令都成立的写法。**范围外残留**：原子 burn 之后再跑 `continue` 仍会重烧一次（没有 proof）。N1 现在只剩「显式换字体」一种触发。不改 schema 与事件，协议快照零 diff。两轮 `/check` 通过。见 [发现清单](docs/REVIEW_FINDINGS_2026_11_28.md)、[方案](docs/ATOMIC_BURN_SETTINGS_FALLBACK_PLAN.md)、[恢复契约](docs/RECOVERY.md)。
 
 ## 2026-11-28
 

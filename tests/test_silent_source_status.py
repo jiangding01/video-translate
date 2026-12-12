@@ -11,8 +11,8 @@
   都落到新分支。
 
 **媒体探测真跑**：源媒体由 ffmpeg lavfi 现造（有音轨 / 无音轨），ffprobe 不打桩。远程用例只
-替掉 ``inspect_remote`` / ``download_remote_media``（网络）；ASR 一律桩成「被调用即失败」，
-唯一需要转写的用例（测试 8）桩成固定结果。
+替掉 ``inspect_remote`` / ``download_remote_media``（网络）；ASR 一律桩成「被调用即失败」。
+测试 8 原本原位换上有声文件后转写，本地源身份之后改为断言 ``continue`` 以源已变化拒绝。
 
 新分支的断言一律用它**独有**的文本 ``当前 Job 无法生成源时间轴``：E16 的文案也含「没有音轨」。
 谓词与 hint 经模块属性取用：旧代码上只有这两组用例报 AttributeError，``status`` 端到端那几条
@@ -41,7 +41,7 @@ from xvt.download import RemoteMediaInfo
 from xvt.errors import SOURCE_AUDIO_MISSING_MARKER, SourceAudioMissingError
 from xvt.job_store import create_job, get_job_file, load_job, save_job
 from xvt.media import probe_media
-from xvt.models import Artifact, Job, StageName, StageStatus, Transcript, Word
+from xvt.models import Artifact, Job, StageName, StageStatus
 from xvt.pipeline.common import artifact_checksum_for, media_info_from_remote_metadata
 from xvt.recovery import build_recovery_plan, file_checksum, valid_artifact_path
 from xvt.workflow import WorkflowOptions
@@ -591,7 +591,12 @@ class SilentSourceStatusTest(_MediaFixtures):
         self.assertEqual(plan.primary_command, f"xvt drop-source-revisions {job_file.resolve()}")
 
     def test_successful_normalize_releases_the_predicate(self) -> None:
-        """方案测试 8：谓词不残留。只钉谓词，不代表推荐「原位换文件」这条路径。"""
+        """方案测试 8 在本地源身份之后的形态：原位换上有声文件不再是一条出口。
+
+        无声失败的 Job 登记了本地源身份，同一路径换成内容不同的文件后，``continue`` 在任何
+        写盘之前以源已变化拒绝（退出码 2），``status`` 归 ``manual_fix`` 且原因是源已变化、
+        不再是无声分支。「谓词随 normalize 成功解除」由谓词单测覆盖。
+        """
 
         media = self.root / "input.mp4"
         shutil.copy2(self.silent, media)
@@ -603,16 +608,20 @@ class SilentSourceStatusTest(_MediaFixtures):
         self.assertIn(_UNIQUE, build_recovery_plan(job_file).reason)
 
         shutil.copy2(self.audible, media)
-        transcript = Transcript("en", "mlx", (Word("Hello.", 200, 1500, 0.9),))
-        with patch("xvt.pipeline.transcription.local.transcribe_audio", return_value=transcript):
-            self.assertEqual(_cli("continue", str(job_file))[0], 0)
+        before = job_file.read_bytes()
+        with _no_asr():
+            code, output_text = _cli("continue", str(job_file))
+        self.assertEqual(code, 2)
+        self.assertIn("被换成了内容不同的文件", output_text)
+        self.assertEqual(job_file.read_bytes(), before)
 
         job = load_job(job_file)
-        self.assertIs(job.stages[StageName.NORMALIZE_AUDIO].status, StageStatus.SUCCEEDED)
-        self.assertIsNone(_predicate(job))
+        self.assertIs(job.stages[StageName.NORMALIZE_AUDIO].status, StageStatus.FAILED)
         plan = build_recovery_plan(job_file)
+        self.assertEqual(plan.category, "manual_fix")
+        self.assertIn("被换成了内容不同的文件", plan.reason)
         self.assertNotIn(_UNIQUE, plan.reason)
-        self.assertEqual(plan.category, "complete")
+        self.assertIsNone(plan.primary_command)
 
 
 class SilentSourceBatchTest(_MediaFixtures):

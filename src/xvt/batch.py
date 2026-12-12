@@ -14,7 +14,7 @@ from xvt.errors import JobLockedError, UserInputError, XvtError
 from xvt.events import Event, EventSink, EventType, create_event, error_event_fields
 from xvt.job_store import load_job, normalize_output_root, utc_now
 from xvt.locking import hold_batch_lock, hold_job_lock, lock_scope
-from xvt.pipeline import error_category
+from xvt.pipeline import error_category, rebind_local_source_identity
 from xvt.process import CommandCancelled, raise_if_cancelled
 from xvt.recovery import build_recovery_plan
 from xvt.subtitles import SUPPORTED_SUBTITLE_EXTENSIONS
@@ -329,6 +329,10 @@ def _process_item(
             # 先取 Job 锁再读取恢复状态与 artifact（锁序先 batch 后 job）：
             # 避免并发命令在读取与执行之间改动 Job，导致按旧状态误判条目已完成。
             hold_job_lock(job_file)
+            # 持有 job 锁之后、按 status 分类之前重新绑定本地源身份（内容未变、元数据变了时），
+            # 让 complete 条目也回到快路径。这是「拒绝判定放行之后才重新绑定」的明确例外：
+            # 它不改变任何拒绝结论（源已换时内容不同，不会写），批处理分类也不是拒绝。
+            rebind_local_source_identity(load_job(job_file))
             category = _record_recovery(item)
             _record_artifacts(item)
             if category == "complete":

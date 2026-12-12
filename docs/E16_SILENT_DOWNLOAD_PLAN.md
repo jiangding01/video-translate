@@ -65,7 +65,7 @@
 
 **设计调整（PR-b 的 /check 第一轮，MEDIUM-1 / MEDIUM-2）**：
 
-- **拒绝前现场复核（MEDIUM-2）**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件。同源且记着无音轨时，拒绝前 `probe_media(source)` 再探测一次，有音轨就放行；复核本身失败（`OSError` / `RuntimeError` / `ValueError`）不拦，交给 ffmpeg。不刷新 `media.json`。
+- **拒绝前现场复核（MEDIUM-2）**：`resume` / `continue` 读的是旧 `media.json`，用户可能已在同一路径换上带音轨的文件。同源且记着无音轨时，拒绝前 `probe_media(source)` 再探测一次，有音轨就放行；复核本身失败（`OSError` / `RuntimeError` / `ValueError`）不拦，交给 ffmpeg。不刷新 `media.json`。**后续变化（2026-12-12）**：[本地源媒体身份方案](LOCAL_SOURCE_IDENTITY_PLAN.md) PR1 之后，登记了源身份的本地 Job 原位换文件会在 `continue` / `resume` / `rebuild-source` 入口就被拒绝，没有身份的旧 Job 换成大小不同的文件也会被 size 证伪拦下；这次复核只在「没有身份的旧 Job、换成大小完全相同的文件」时才走得到，「换上带音轨的文件后继续」不再是出口，出口一律是新建 Job。
 - **两种文案（MEDIUM-1）**：判据是 `job.config["subtitles"]`（只在创建时由 `--subtitles` 写入；不用 `input_subtitles` artifact，平台字幕也登记成它）。没给源字幕：提示新建 Job 并加 `--subtitles`；给了却仍要规范化，只可能是显式要求用音频对齐或重建时间轴，此时提示去掉 `--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`，保留源字幕原时间轴，而不是「请提供 --subtitles」。
 
 ## 不改的东西

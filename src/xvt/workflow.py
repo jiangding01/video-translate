@@ -26,6 +26,7 @@ from xvt.events import EventSink, EventType, create_event, error_event_fields, j
 from xvt.job_store import get_job_directory, get_job_file, load_job, save_job
 from xvt.models import Artifact, Job, StageName, StageStatus
 from xvt.pipeline import (
+    LOCAL_SOURCE_IDENTITY_KEY,
     REPAIR_POLISH_DRAFT_MANUAL_FIX_MESSAGE,
     add_artifact,
     agent_semantic_review_waiting,
@@ -45,7 +46,11 @@ from xvt.pipeline import (
     error_category,
     finalize_acknowledged_subtitle_review,
     is_subtitle_input,
+    local_source_media_check,
+    local_source_stat,
     pending_translation_import_blocker,
+    rebind_local_source_identity,
+    registered_local_source_identity,
     resolved_translation_policy,
     resume_job,
     resume_remote_transcription,
@@ -900,12 +905,38 @@ def relink_source_media(job_file: str | Path, media: str | Path) -> Path:
     if not media_path.is_file():
         raise UserInputError(f"source media candidate does not exist: {media_path}")
     media_path = media_path.resolve()
+    stat_before_checksum = local_source_stat(media_path)
     if file_checksum(media_path) != proof["source_media_checksum"]:
         raise UserInputError(
             "source media candidate checksum does not match the burn proof's source media"
         )
-    if media_path == Path(_burn_media_value(job, config)).expanduser().resolve():
+    previous_media = Path(_burn_media_value(job, config)).expanduser().resolve()
+    if media_path == previous_media:
         return media_path
+
+    # 本地源身份随搬家同步（只在内容校验通过之后）。搬的是**烧录媒体**，不一定是转写源：
+    # - 已有身份且 sha256 等于 proof 登记的源媒体：搬的就是转写源，改写 path 与元数据四项；
+    # - 没有身份的旧 Job、且搬家前烧录媒体就是 job.input：按 proof 的 checksum 为新位置
+    #   新建身份（有内容背书的绑定），否则旧路径的 size 证伪会在那里误报；
+    # - 其余（例如 --burn-media 的另一个文件）不动身份。
+    identity = registered_local_source_identity(job)
+    synced: dict[str, Any] | None = None
+    if identity is not None:
+        if identity["sha256"] == proof["source_media_checksum"]:
+            synced = {**identity, "path": str(media_path), **stat_before_checksum}
+    elif (
+        job.config.get("input_kind") != "subtitle"
+        and previous_media == Path(job.input).expanduser().resolve()
+    ):
+        synced = {
+            "path": str(media_path),
+            **stat_before_checksum,
+            "sha256": proof["source_media_checksum"],
+        }
+    if synced is not None:
+        if local_source_stat(media_path) != stat_before_checksum:
+            raise UserInputError(f"源文件在登记期间被修改：{media_path}；请等文件写完后重新运行。")
+        job.config[LOCAL_SOURCE_IDENTITY_KEY] = synced
 
     set_workflow_config(job, replace(config, burn_media=str(media_path)))
     save_job(job)
@@ -1278,6 +1309,34 @@ def plan_advance_steps(job: Job, config: WorkflowConfig) -> tuple[str, ...]:
     if goals.needs_burn and not _burn_satisfied(job, config):
         steps.append("burn")
     return tuple(steps)
+
+
+def transcription_leg_needs_repair(job: Job) -> bool:
+    """``continue`` 是否要先补齐转写腿（``continue_workflow`` 进入转写腿修复的**唯一**判定）。
+
+    ``plan_advance_steps`` 不管转写腿：已完成的 Job 丢了 ``source.srt`` 时计划为空，
+    ``continue`` 却仍要修它。三个条件与 ``continue_workflow`` 原先就地写的逐字相同，包括
+    ``"source_strategy" in job.config`` 这道守卫——没有 ``source_selection`` 登记时
+    ``source_selection_matches`` 恒为假，去掉守卫会把缺 ``source_strategy`` 的旧 Job 判成
+    「永远要修」。
+    """
+
+    source_cues = valid_artifact_path(job, "source_cues")
+    source_srt = valid_artifact_path(job, "source_srt")
+    source_selection_missing = "source_strategy" in job.config and not source_selection_matches(job)
+    return source_cues is None or source_srt is None or source_selection_missing
+
+
+def workflow_has_pending_work(job: Job, config: WorkflowConfig) -> bool:
+    """端到端 Job 还有没有工作要做：推进计划非空，或转写腿要修。
+
+    **只**给 ``status`` 的本地源身份外层包装与 ``continue`` 的源变化门用，判断「源已被换掉
+    时，这个 Job 还会不会消费源或派生状态」。``continue_workflow`` 的推进逻辑不用它：那里
+    要的是「要不要进转写腿修复」，用它会让还有翻译或烧录步骤的 Job 先进 ``resume_job``、
+    重跑源字幕 QA 并重写 ``source.srt``。严格只读。
+    """
+
+    return bool(plan_advance_steps(job, config)) or transcription_leg_needs_repair(job)
 
 
 def planned_run_steps(options: WorkflowOptions) -> list[str]:
@@ -1845,7 +1904,7 @@ def continue_workflow(
 ) -> WorkflowResult:
     path = Path(job_file).expanduser().resolve()
     job = load_job(path)
-    require_workflow_config(job)
+    config = require_workflow_config(job)
 
     if event_sink:
         event_sink(
@@ -1856,6 +1915,17 @@ def continue_workflow(
             )
         )
     try:
+        # 本地源媒体在 Job 创建后被换成了内容不同的文件。还有工作要做时，任何写盘之前
+        # 拒绝：这个 Job 的时间轴、转写与翻译都来自原文件，推进只会把它们沿用到新文件上。
+        # 没有剩余工作时照旧以 complete 返回（不消费源），与 status 的「complete 加注」同口径。
+        # 只管本地 Job，与下面只管远程 Job 的 E16 互斥。
+        # 判定与「还有没有工作」共用一份只读记忆化：烧录 Job 的指纹回退会再哈希源文件，
+        # 同一次判定内不读两遍。下面的重新绑定复用这次的结果，同样不再整读。
+        with readonly_checksum_scope():
+            source_check = local_source_media_check(job)
+            pending = source_check.reason is not None and workflow_has_pending_work(job, config)
+        if pending:
+            raise UserInputError(str(source_check.reason))
         # E16：上一次下载拿到了无声视频而站点明明有音频。同一份格式清单交给 yt-dlp 结果
         # 是确定的，必须在**任何下载之前**拒绝，不让 continue 再白下一遍视频后原地失败。
         # 放在转写腿判定之前，一处同时挡住转写腿（ACQUIRE）与烧录腿补下载（RENDER）两个
@@ -1875,15 +1945,14 @@ def continue_workflow(
                 f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
                 f"{shlex.quote(str(path))}，再重新运行 continue。"
             )
+        # 本地源身份、E16、T7 三道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，
+        # 复用入口那次哈希。拒绝时走不到这里，Job 一个字节都不改。
+        if source_check.reason is None:
+            rebind_local_source_identity(job, source_check)
         # source_srt 缺失说明转写腿在 QA/渲染处中断（例如 QA needs_review 后
         # 被人工确认放行）：与缺 source_cues 一样先补齐转写腿再推进。
-        source_cues = valid_artifact_path(job, "source_cues")
-        source_srt = valid_artifact_path(job, "source_srt")
-        source_selection_missing = "source_strategy" in job.config and not source_selection_matches(
-            job
-        )
-        if source_cues is None or source_srt is None or source_selection_missing:
-            if source_cues is not None:
+        if transcription_leg_needs_repair(job):
+            if valid_artifact_path(job, "source_cues") is not None:
                 resume_job(path, event_sink=event_sink)
             else:
                 parsed_input = urlparse(job.input)

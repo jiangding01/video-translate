@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -613,6 +613,252 @@ def source_revisions_at_risk(job: Job) -> str | None:
         "副本、media.json、转写 checkpoint 或原始媒体）不全时，这也是唯一能走通的出口。"
     )
     return reason
+
+
+# 本地源媒体身份（docs/LOCAL_SOURCE_IDENTITY_PLAN.md）。键名刻意不叫
+# ``source_media_identity``：那是 v2 烧录 proof 里一个 schema 不同的字段。
+LOCAL_SOURCE_IDENTITY_KEY = "local_source_identity"
+_LOCAL_SOURCE_STAT_FIELDS = ("size", "mtime_ns", "ctime_ns", "ino")
+
+
+@dataclass(frozen=True, slots=True)
+class LocalSourceCheck:
+    """``local_source_media_check`` 的一次判定结果。
+
+    - ``reason``：源已被换成内容不同的文件时的原因文案，否则 ``None``；
+    - ``path``：被判定的那个文件（命中时供 ``status`` 的加注点名）；
+    - ``rebind``：第 3 段判定**内容相同**时，**哈希之前**那次 ``stat`` 的元数据四项；
+      ``rebind_local_source_identity`` 改写前再 ``stat`` 一次与它比对，一致才改写（哈希期间
+      文件被动过就不一致），所以不再读一遍源文件，也不需要谓词自己在哈希后复核。
+    """
+
+    reason: str | None
+    path: Path | None = None
+    rebind: dict[str, int] | None = None
+
+
+def local_source_stat(path: Path) -> dict[str, int]:
+    """身份里的元数据四项：``size`` / ``mtime_ns`` / ``ctime_ns`` / ``ino``。"""
+
+    stat = path.stat()
+    return {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "ctime_ns": stat.st_ctime_ns,
+        "ino": stat.st_ino,
+    }
+
+
+def local_source_identity_record(
+    path: Path, *, stat_before: dict[str, int] | None = None
+) -> dict[str, Any]:
+    """为 ``path`` 现算一份本地源身份；登记期间文件被改动时以 ``UserInputError`` 拒绝。
+
+    哈希前后各 ``stat`` 一次，四项不一致说明登记的 sha256 与元数据可能不属于同一份
+    内容（TOCTOU），宁可拒绝也不登记一个会永久误判的身份。``stat_before`` 是调用方在
+    ``probe_media`` **之前**取的那次 ``stat``：传进来就把探测也括进两次 ``stat`` 之间，
+    ``media.json`` 与身份描述的必然是同一份文件。
+    """
+
+    before = local_source_stat(path) if stat_before is None else stat_before
+    digest = checksum(path)
+    if local_source_stat(path) != before:
+        raise UserInputError(f"源文件在登记期间被修改：{path}；请等文件写完后重新运行。")
+    return {"path": str(path), **before, "sha256": digest}
+
+
+def _is_local_media_job(job: Job) -> bool:
+    if job.config.get("input_kind") == "subtitle":
+        return False
+    parsed = urlparse(job.input)
+    return not (parsed.scheme in {"http", "https"} and parsed.hostname)
+
+
+def registered_local_source_identity(job: Job) -> dict[str, Any] | None:
+    """格式完好的本地源身份；缺键或类型不对（int 排除 bool）时返回 ``None``，按旧 Job 处理。"""
+
+    identity = job.config.get(LOCAL_SOURCE_IDENTITY_KEY)
+    if not isinstance(identity, dict):
+        return None
+    path, digest = identity.get("path"), identity.get("sha256")
+    if not (isinstance(path, str) and path and isinstance(digest, str) and digest):
+        return None
+    for field in _LOCAL_SOURCE_STAT_FIELDS:
+        value = identity.get(field)
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+    return identity
+
+
+def _local_source_changed_reason(path: Path | str) -> str:
+    return (
+        f"本地源媒体在 Job 创建后被换成了内容不同的文件：{path}。这个 Job 的时间轴、转写与"
+        "翻译都来自原文件，不能沿用到新文件上。放回原文件后重新运行 xvt status 查看下一步；"
+        "要处理新文件，请用它新建 Job。"
+    )
+
+
+def _legacy_source_size_changed(job: Job, source: Path) -> bool:
+    """没有身份的旧 Job 唯一的一项纯证伪：``media_info`` 记的大小与当前文件不同。"""
+
+    from xvt.recovery import valid_artifact_path
+
+    media_path = valid_artifact_path(job, "media_info")
+    if media_path is None:
+        return False
+    try:
+        data = json.loads(media_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict) or data.get("path") != job.input:
+        return False
+    # 本改动之前就做过 relink-source-media 的旧 Job：烧录媒体已搬走，job.input 上的文件
+    # 不再是这个 Job 在用的源，那里出现一个大小不同的无关文件不能算源被换掉。
+    try:
+        workflow = get_workflow_config(job)
+    except ValueError:
+        workflow = None
+    if workflow is not None and workflow.burn_media:
+        burn_media = Path(workflow.burn_media).expanduser().resolve()
+        if burn_media != Path(job.input).expanduser().resolve():
+            return False
+    size = data.get("size_bytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        return False
+    try:
+        return size != source.stat().st_size
+    except OSError:
+        return False
+
+
+def local_source_media_check(job: Job) -> LocalSourceCheck:
+    """本地源媒体是否已被换成内容不同的文件：唯一只读判定，命中时 ``reason`` 是原因文案。
+
+    ``status`` 的外层包装、``continue`` 的源变化门、``batch-continue`` 的重新绑定共用它；
+    ``resume`` / ``rebuild-source`` 经 ``transcription_source_media_check`` 共用它。
+
+    不适用（恒判未变化）：远程 Job、纯字幕 Job、被判定的文件不是现存文件（缺失由既有
+    逻辑处理）。被判定的文件：登记了身份时是身份里的 ``path``，旧 Job 是 ``job.input``。
+
+    登记了身份时三段判定：
+
+    1. ``size`` 与登记值不同：内容必然不同，判已变化，**不哈希**（纯证伪）；
+    2. 元数据四项都与登记值相同：判未变化（快路径；约束 9 的第二处例外，``touch`` 伪造得了
+       mtime、伪造不了 ctime，四项全同即登记之后这个 inode 没被写过、没被换掉）；
+    3. 其余：算内容 SHA-256 与登记值比对。哈希走 ``recovery.file_checksum``，在 ``status``
+       的只读作用域内与烧录指纹回退共用记忆化。文件读不了（例如 ``chmod 000``）时无法
+       核验，判未变化：``status`` 不该因此崩溃，批处理也不该把已完成的条目改判失败。
+       这是 fail open，已登记为残留：「同 size 替换、且替换后不可读」会漏判，而 ``continue``
+       的翻译与字幕 QA 步骤并不读源文件，漏判时可能先推进（甚至付费翻译），到转写或烧录
+       读文件时才失败。
+
+    旧 Job（没有格式完好的身份）只做 ``_legacy_source_size_changed`` 一项纯证伪。
+
+    严格只读：不写盘、不改 Job。
+    """
+
+    from xvt.recovery import file_checksum
+
+    if not _is_local_media_job(job):
+        return LocalSourceCheck(None)
+    identity = registered_local_source_identity(job)
+    if identity is None:
+        source = Path(job.input)
+        if not source.is_file():
+            return LocalSourceCheck(None)
+        if _legacy_source_size_changed(job, source):
+            return LocalSourceCheck(_local_source_changed_reason(source), source)
+        return LocalSourceCheck(None, source)
+
+    source = Path(identity["path"])
+    if not source.is_file():
+        return LocalSourceCheck(None)
+    try:
+        before = local_source_stat(source)
+    except OSError:
+        return LocalSourceCheck(None)
+    if before["size"] != identity["size"]:
+        return LocalSourceCheck(_local_source_changed_reason(source), source)
+    if all(before[field] == identity[field] for field in _LOCAL_SOURCE_STAT_FIELDS):
+        return LocalSourceCheck(None, source)
+    try:
+        digest = file_checksum(source)
+    except OSError:
+        return LocalSourceCheck(None, source)
+    if digest != identity["sha256"]:
+        return LocalSourceCheck(_local_source_changed_reason(source), source)
+    return LocalSourceCheck(None, source, before)
+
+
+def transcription_source_media_check(job: Job) -> LocalSourceCheck:
+    """``resume`` / ``rebuild-source`` 入口的判定：在身份 ``path`` 之外，再核对 ``job.input``。
+
+    转写腿读的始终是 ``job.input``。``relink-source-media`` 把身份 ``path`` 改到一份副本之后，
+    原文件仍在 ``job.input`` 上被转写腿消费，却不再受 ``local_source_media_check`` 保护。
+    所以 ``job.input`` 存在、且不是身份 ``path`` 时，把它的内容也与 ``sha256`` 比对，不同即
+    判已变化。``status`` 与 ``continue`` 的门只看身份 ``path``：``job.input`` 上出现一个与
+    转写无关的文件，不该让完成态 Job 被误判。
+    """
+
+    from xvt.recovery import file_checksum
+
+    result = local_source_media_check(job)
+    if result.reason is not None:
+        return result
+    identity = registered_local_source_identity(job)
+    if identity is None or not _is_local_media_job(job):
+        return result
+    source = Path(job.input)
+    if not source.is_file() or source.resolve() == Path(identity["path"]).resolve():
+        return result
+    try:
+        digest = file_checksum(source)
+    except OSError:
+        # 与 local_source_media_check 第 3 段同一口径：读不了就无法核验，不在这里拒绝
+        # （fail open，已登记为残留）；resume / rebuild-source 随后读这个文件时报出原本的错误。
+        return result
+    if digest != identity["sha256"]:
+        return LocalSourceCheck(_local_source_changed_reason(source), source)
+    return result
+
+
+def rebind_local_source_identity(job: Job, check: LocalSourceCheck | None = None) -> bool:
+    """内容未变而元数据变了时，把身份的元数据四项改写为当前值并落盘；改写了返回 True。
+
+    ``touch``、不带 ``-p`` 的 ``cp``、备份还原、写 ``xattr`` 之后 mtime / ctime / ino 会变而
+    内容不变，不改写的话每次判定都要落到第 3 段整读源文件。``sha256`` 与 ``path`` 不变。
+
+    ``check`` 是调用方在入口已做过的那次判定，传进来就不再读一遍源文件；改写前再 ``stat``
+    一次，与哈希**之前**那次不一致就放弃（哈希期间文件被动过）。**只在持有 Job 锁、且
+    全部拒绝判定都放行之后调用**（拒绝时 Job 一个字节都不改）；``status`` 不调用。
+
+    读源文件遇到 ``OSError`` 时静默返回 False：重新绑定只是省掉下一次哈希，不能让
+    ``batch-continue`` 因此把可复用的条目改判失败。
+    """
+
+    try:
+        if check is None:
+            check = local_source_media_check(job)
+        identity = registered_local_source_identity(job)
+        if (
+            check.reason is not None
+            or check.rebind is None
+            or check.path is None
+            or identity is None
+        ):
+            return False
+        # check.path 本由 Path(identity["path"]) 构造，现有调用点上恒等；这道判断只防调用方
+        # 传入的是另一个 Job（或改写之前）的判定结果。
+        if Path(identity["path"]) != check.path:
+            return False
+        current = local_source_stat(check.path)
+    except OSError:
+        return False
+    if current != check.rebind:
+        return False
+    identity.update(current)
+    save_job(job)
+    return True
 
 
 def pending_translation_import_blocker(job: Job, config: WorkflowConfig) -> str | None:

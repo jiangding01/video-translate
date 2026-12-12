@@ -156,6 +156,7 @@ xvt status JOB_FILE [--json]
 - 可选参数：`--json`。优先使用本命令提供的 `recovery_plan` / `advance_steps`，不要猜测该运行 `resume` 还是 `continue`。若烧录目标的其他静态条件和 v2 proof 均有效、但已登记成品缺失或 checksum 失效，状态为 `awaiting_input`：首选命令是 `relink-burned-output`，备选是显式 `continue` 重烧；这只表示成品**可能**可重新关联，命令仍会重新校验实际源媒体内容。
 - 语义校对停在 `awaiting_input` 时，`status` 与等待终态都会按 `cue 区间: message` 摘要几行语义问题（单条截到 120 字符、最多 5 条、超出补一行「还有 N 条」），不必自己打开 `translation-semantic-qa.json` 才知道是哪几句、错在哪。完整 message 仍以报告为准，报告路径就列在摘要下面；`--json` 与 `--events-jsonl` 等机器通道不打这几行，机器消费方读报告比读截断摘要准确。
 - 校验强度：`status` 对产物做与 `continue` 完全相同的全量 checksum 校验，不是「轻量版 `verify`」；同一次调用内对同一个文件只哈希一次，因此哈希量与 `verify` 相同。两者的差别在输出粒度（`status` 给恢复计划，`verify` 给逐产物 pass/warn/fail）和退出码（`status` 恒为 0，`verify` 有 fail 时为 5）。
+- 本地源文件被原位换成内容不同的文件后：还有工作要做的 Job 归 `manual_fix`、不推荐命令；已完成的 Job 保持 `complete`，原因带注。见[本地源文件被原位替换](#1-单命令完成翻译与烧录)。
 
 </details>
 
@@ -171,6 +172,7 @@ xvt continue JOB_FILE [--cookies-from-browser BROWSER] [--proxy URL]
 - 位置参数：`job_file`。
 - 远程重试：`--cookies-from-browser`、`--proxy`。
 - 人工确认：`--acknowledge-subtitle-review` 只确认当前 `needs_review` 字幕 QA；`--acknowledge-translation-review` 只确认当前译文语义报告。两者都不能绕过 error 级确定性 QA。
+- 本地源文件被原位换成内容不同的文件、且还有工作要做时，在写盘之前以退出码 2 拒绝；没有剩余工作时照旧报完成。
 - 事件：`--events-jsonl`。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0（`awaiting_input` 是 Agent 协议的正常步骤，这是承诺不是疏漏）；需要脚本区分「完成」与「等待回填」时加上它，等待态返回退出码 10；旗标只改退出码，不发 `cli_failed`，Job / batch 状态与事件流完全不变。
 
@@ -220,6 +222,7 @@ xvt batch-continue BATCH_FILE [--events-jsonl] [--fail-on-waiting]
 - 已完成条目的**中间**产物（`normalized_audio`、`word_transcript`、批次 manifest 等）失效不再改写成失败：条目仍是 `completed`，只在 `item["verification"]` 与 `batch_item_completed` 事件里标注 `degraded` 并列出失效 kind，需要逐项审计时运行 `xvt verify JOB`。交付物失效不适用此放行——缺烧录成品仍停在 relink 引导，缺 `bilingual.ass` 或 `source.srt` 会落到 `continue` 重建（前者由 `render` 零 API 成本重新渲染，后者由 `resume` 重建）。
 - 普通模式（不加 `--events-jsonl`）会在汇总行之后逐条打印需要处理的条目：状态、`job.json` 路径、恢复建议与可复制的下一步命令（最多展开 10 条，其余提示改用 `--events-jsonl` 看全量）。所有打进终端的人读行都会转义控制字符（`\r`、ESC 等显示为 `\r` / `\x1b`，中文等正常 Unicode 不变），避免扫描到的文件名、远端视频标题或错误消息覆盖已打印的行、清屏并伪造出一条 `next:` 命令；这是全 CLI 的统一行为，不限于批处理条目导航。反过来，**stdout 上的纯产物路径清单不转义**——那是给 `xargs` / 管道消费的契约，转义会改掉真实路径；`--events-jsonl` 的事件流同样保留原文。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0；加上它之后，「无失败条目、有等待条目」返回退出码 10；有失败条目仍返回 6（**6 优先于 10**，失败压过等待）。
+- 本地源文件被原位换成内容不同的文件时：已完成条目照旧复用（原因带注），其余条目标为失败（原本等待中的也一样）。
 
 </details>
 
@@ -261,7 +264,7 @@ xvt relink-source-media JOB_FILE NEW_MEDIA [--events-jsonl]
 - 位置参数：`job_file`、`new_media`。
 - 用途：**源媒体**（不是烧录成品）永久换了位置、内容没变时，把持久化的 `config.workflow.burn_media` 指到新路径。状态机本来就认内容：路径变了但内容 checksum 仍等于 v2 proof 登记那份时，烧录派生指纹照旧成立，因此命令执行完 Job 通常直接回到 `complete`，**零重烧**。此前达成同样效果只能手改 `job.json`。
 - 只认内容 checksum：新文件的 SHA-256 必须等于 v2 proof 里的 `source_media_checksum`，否则以退出码 2 拒绝。没有 checksum 有效的 `version=2` burn proof 时同样拒绝——没有基线就证明不了是同一份媒体（legacy fingerprint 不给这条出口，与 `relink-burned-output` 同口径）。
-- 只写 `config.workflow.burn_media` 一个字段：不重烧、不改 artifact 登记、不改 stage，失败时 Job 一个字节都不改。因为没有产物变动，`--events-jsonl` 只输出 CLI 终态事件（`cli_completed`，带 `media` 字段给出新路径），不发 artifact 事件。
+- 只写 `config.workflow.burn_media`，以及在搬的就是转写源时同步 `config.local_source_identity` 里记的路径（用 `--burn-media` 指定的另一个文件不动它）：不重烧、不改 artifact 登记、不改 stage，失败时 Job 一个字节都不改。因为没有产物变动，`--events-jsonl` 只输出 CLI 终态事件（`cli_completed`，带 `media` 字段给出新路径），不发 artifact 事件。
 - 存量 v2 proof（缺可选字段 `source_media_identity`，即该 Job 上一次烧录早于该字段引入）仍会被接受并写入新路径，但指纹回退拿不到授权，`status` 会要求重烧一次（重烧后新 proof 即补上该字段）。
 - 远程 Job 不支持：媒体是 Job 内登记的下载产物，不是文件系统上的用户文件，「搬家」不适用；下载产物缺失时直接 `continue` 重新获取。
 - `status` 已经接入这条命令：源媒体不在登记路径、且 Job 有 checksum 有效的 v2 proof 时，恢复计划的首选命令就是 `xvt relink-source-media JOB NEW_MEDIA_PATH`（新路径是占位符，替换成媒体现在的位置即可）；只有 legacy fingerprint 的旧 Job 不提示它（对它们这条命令会失败），仍只提示把文件原样放回原路径。
@@ -318,6 +321,7 @@ xvt resume JOB_FILE [--events-jsonl]
 - 位置参数：`job_file`。
 - 可选参数：`--events-jsonl`。它不完成持久化的翻译或烧录目标；端到端 Job 通常应使用 `continue`。
 - 远程 Job：优先复用 checksum 有效的已下载媒体（`source_video` / `downloaded_media`）；没有可复用媒体时委派远程恢复路径重新获取，因此**可能触发一次媒体下载**，并使用 Job 已持久化的 Cookie 配置。
+- 本地 Job 的源文件被原位换成内容不同的文件时，在任何写盘之前以退出码 2 拒绝。
 
 </details>
 
@@ -330,6 +334,7 @@ xvt rebuild-source JOB_FILE --strategy asr
 ```
 
 - 位置参数：`job_file`；必填参数：`--strategy asr`。
+- 本地 Job 的源文件被原位换成内容不同的文件时，在改动 Job 之前以退出码 2 拒绝：不在旧 Job 上对新文件重建，新文件请新建 Job。
 - 远程访问：`--cookies-from-browser`、`--proxy`。
 - 事件：`--events-jsonl`。
 
@@ -687,7 +692,15 @@ uv run --no-sync xvt run "https://www.youtube.com/watch?v=VIDEO_ID" \
 
 **下载到无声视频会 fail closed（E16）**：无 Cookie / 非 YouTube 的直接下载完成后，若 ffprobe 显示没有音轨、而 yt-dlp 的格式清单里确有音频格式（常见成因：格式清单没有标注编码，yt-dlp 合并时丢弃了音轨），XVT 会删掉这次下载的文件，以退出码 3 失败，文案以 `[source-audio-missing]` 开头并说明根因。重试不会变好（同一份清单、同一版 yt-dlp，结果是确定的），`status` 归为 `manual_fix` 且不给命令，`continue` 在重新下载之前就拒绝。出口：手动下载带音轨的视频，用本地文件新建 `run`；已有字幕时加 `--subtitles`。**升级 yt-dlp 之后仍需新建 Job**——旧 Job 不会被自动重试。远程视频本身无声、或预检失败无从判断时不拦。
 
-**无声视频需要转写时同样会被拒绝**：规范化音频之前发现源媒体没有音轨（本地文件，或下载闸门没拦下的远程无声视频），XVT 以退出码 2 失败，报错点名实际需要音频的选项（`rebuild-source --strategy asr` / `--source-strategy asr` / `--align-subtitles`，或普通转写）并给出出口。出口一律是**新建 Job**：没提供过源字幕就加 `--subtitles`；提供过源字幕，就提供同一份字幕、去掉需要音频的选项（`--source-strategy` 用 auto 或 subtitles），保留源字幕原时间轴；远程 Job 还可以改用平台字幕，或手动下载带音轨的视频改用本地文件。之后 `status` 归为 `manual_fix`，原因写明「源媒体没有音轨（路径），当前 Job 无法生成源时间轴」加同一段出口，不推荐任何命令（旧版本留下的这类 Job 同样识别得到）；`batch-continue` 汇总里的恢复建议同样带上这个根因。不建议在原路径换上带音轨的文件后 `continue`：`continue` 不刷新已记录的媒体信息，会带着旧文件的时长与画幅跑完。
+**无声视频需要转写时同样会被拒绝**：规范化音频之前发现源媒体没有音轨（本地文件，或下载闸门没拦下的远程无声视频），XVT 以退出码 2 失败，报错点名实际需要音频的选项（`rebuild-source --strategy asr` / `--source-strategy asr` / `--align-subtitles`，或普通转写）并给出出口。出口一律是**新建 Job**：没提供过源字幕就加 `--subtitles`；提供过源字幕，就提供同一份字幕、去掉需要音频的选项（`--source-strategy` 用 auto 或 subtitles），保留源字幕原时间轴；远程 Job 还可以改用平台字幕，或手动下载带音轨的视频改用本地文件。之后 `status` 归为 `manual_fix`，原因写明「源媒体没有音轨（路径），当前 Job 无法生成源时间轴」加同一段出口，不推荐任何命令（旧版本留下的这类 Job 同样识别得到）；`batch-continue` 汇总里的恢复建议同样带上这个根因。不要在原路径换上带音轨的文件后 `continue`：这个 Job 的时间轴与媒体信息都来自原文件，换成内容不同的文件后 `continue` / `resume` / `rebuild-source` 会以退出码 2 拒绝（见下文「本地源文件被原位替换」），出口仍是新建 Job。
+
+**本地源文件被原位替换**：本地 Job 在 `run` 时记下源文件的内容身份（路径、大小、时间戳与 SHA-256，存在 `job.json` 的 `config.local_source_identity`），所以 `run` 会多整读一遍源文件（1 GB 文件热缓存下约多 0.3 秒；带 `--subtitles` 的 Job 原本不读整个源文件）。之后在原路径把源文件换成内容不同的文件：
+
+- 还有工作要做时，`continue`、`resume`、`rebuild-source` 在写盘之前以退出码 2 拒绝，原因写明「本地源媒体在 Job 创建后被换成了内容不同的文件」；`status` 归 `manual_fix`、不推荐命令；`batch-continue` 把这类条目标为失败（原本等待中的条目因此也计为失败，退出码 6）。
+- 已经完成、没有剩余工作的 Job 保持 `complete`，`status` 只在原因后加注「交付物对应原文件」；`continue` 照旧报完成，`batch-continue` 照旧复用。
+- 出口：把原文件放回原路径后重新运行 `xvt status`；要处理新文件，请用它**新建 Job**。
+
+只 `touch`、`chmod`、不带 `-p` 的 `cp` 或用播放器打开过源文件（内容没变）不会被误判，只是之后的 `status` 要整读一遍源文件确认内容；下一次 `continue`、`resume`、`rebuild-source` 或 `batch-continue` 会把新的时间戳记回 Job，`status` 随之回到不读文件的快路径。**已知空窗**：`translate`、`apply`、`import-translation`、`burn`、`preview` 等原子命令暂不做这项检查，仍会按原文件的媒体信息运行（命令入口检查待后续版本）；`apply --continue` 与 `continue --acknowledge-*` 会先写入回填或确认，再在 `continue` 处被拒。换源之后请只用 `xvt status` 查看。
 
 普通运行无需额外参数即可在终端看到阶段进度。阶段切换会立即显示，下载、faster-whisper 转写和烧录会显示百分比、速度或剩余时间，MLX Whisper 会显示已运行时长，翻译会显示当前批次。进度写入 stderr，最终 Job 和产物路径仍写入 stdout，现有脚本可以继续读取路径。
 
