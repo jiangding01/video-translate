@@ -303,20 +303,19 @@ class ResumeRestoreTest(_LegFixtures):
         self.assertEqual(_job_snapshot(job_file), before)
 
     def test_source_modified_during_restore_is_rejected(self) -> None:
-        import xvt.pipeline.transcription.resume as resume
+        # 补回的唯一实现 restore_media_info 在 pipeline.common：打桩点放在它的调用点上。
+        import xvt.pipeline.common as common
 
         job_file = self._translated()
         self._drop(job_file, "media_info", "source_srt")
-        real_probe = resume.probe_media
+        real_probe = common.probe_media
 
         def probe_then_touch(path: Path) -> Any:
             info = real_probe(path)
             _touch(self.media)  # 探测之后、登记之前被动过
             return info
 
-        with patch(
-            "xvt.pipeline.transcription.resume.probe_media", side_effect=probe_then_touch
-        ) as probe:
+        with patch("xvt.pipeline.common.probe_media", side_effect=probe_then_touch) as probe:
             code, text = _cli("resume", str(job_file))
         self.assertEqual(code, 2, text)
         self.assertIn(_RESTORE_RACE, text)
@@ -344,7 +343,7 @@ class ResumeRestoreTest(_LegFixtures):
                 side_effect=rebind_then_touch,
             ),
             patch(
-                "xvt.pipeline.transcription.resume.probe_media",
+                "xvt.pipeline.common.probe_media",
                 side_effect=AssertionError("must not probe a modified source"),
             ),
         ):
@@ -358,10 +357,16 @@ class ResumeRestoreTest(_LegFixtures):
 
         job_file = self._translated()
         self._drop(job_file, "source_cues", "media_info")
-        with patch(
-            "xvt.pipeline.transcription.resume.probe_media",
-            side_effect=AssertionError("must not restore on the invalid-cues branch"),
-        ):
+        # 两处探测都打桩：补回的唯一实现在 common；resume 自己在 cues 失效分支上还有一处探测，
+        # 这条分支既不补回、也不该探测源。
+        with ExitStack() as stack:
+            for target in _PROBE_FORBIDDEN:
+                stack.enter_context(
+                    patch(
+                        target,
+                        side_effect=AssertionError("must not probe on the invalid-cues branch"),
+                    )
+                )
             code, text = _cli("resume", str(job_file))
         self.assertEqual(code, 2, text)
         self.assertIn(f"任务失败：{_OLD_MEDIA_ERROR}", text)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,7 @@ from xvt.events import (
     job_event_fields,
     redact_text,
 )
-from xvt.job_store import get_job_file, load_job, save_job, utc_now
+from xvt.job_store import get_job_directory, get_job_file, load_job, save_job, utc_now
 from xvt.media import MediaInfo, probe_media
 from xvt.models import Artifact, Cue, Job, StageName, StageStatus, Word
 from xvt.render import AssStyleOptions, effective_dimensions
@@ -75,12 +76,39 @@ def translation_source_media(job: Job, config: WorkflowConfig | None) -> dict[st
         return {}
     path = valid_artifact_path(job, "media_info")
     if path is None:
-        raise ValueError("translation QA requires checksum-valid media metadata")
+        raise UserInputError(media_info_unavailable_message(job))
     data = json.loads(path.read_text(encoding="utf-8"))
     source = valid_artifact_path(job, "source_video")
     if source is not None and str(source) != data.get("path"):
         data = asdict(probe_media(source))
     return data
+
+
+def media_info_unavailable_message(job: Job) -> str:
+    """``media_info`` 失效时命令自身报错的**唯一**文案：给出可执行的出口。
+
+    ``translation_source_media`` 与直读 ``media_info`` 的 ``resegment_translation`` 共用。
+
+    可补回时推荐 ``resume`` 再看 ``status``，**不说「重试本命令」**：``apply`` /
+    ``apply-translation`` 这类命令失败前已写过盘，重试必然失败，出口一律回到 ``status``
+    导航。补不回时用 ``media_info_restore_blocker`` 的文案。其余（例如 ``source_cues``
+    失效）保留原句。只读：不探测、不写盘。
+    """
+
+    from xvt.recovery import valid_artifact_path
+
+    if valid_artifact_path(job, "source_cues") is not None:
+        if media_info_restorable(job):
+            job_file = shlex.quote(str(get_job_file(job)))
+            return (
+                f"media.json 已失效；先运行 xvt resume {job_file} 补回（它会补回 media.json 并按"
+                "现有 source cues 重写源字幕产物，不推进翻译与烧录），再运行 "
+                f"xvt status {job_file} 查看下一步。"
+            )
+        blocker = media_info_restore_blocker(job)
+        if blocker is not None:
+            return blocker
+    return "translation QA requires checksum-valid media metadata"
 
 
 def translation_qa_context(job: Job) -> dict[str, Any]:
@@ -840,10 +868,8 @@ def transcription_repair_blocker(
     1. ``transcription_source_media_check`` 的原因：除身份 ``path`` 外还核对 ``job.input``，
        ``status`` 的源身份外层看不到这一层。调用方已经算好这次核验时传入 ``source_check``，
        不再重算（relink 到副本之后它每次都要整读 ``job.input``）；
-    2. ``media_info`` 失效且补不回：纯字幕 Job 不需要它；远程 Job 不就地补回；没有登记身份的
-       旧 Job 无从核验源文件（唯一的 size 证伪恰恰要用失效的 ``media_info``），补回会把被换掉
-       的文件洗成新基线；身份 ``path`` 不是现存文件时无从探测。报身份 ``path`` 而不是
-       ``job.input``：relink 之后身份 ``path`` 才是核验过的新位置。
+    2. ``media_info`` 失效且补不回：判定表与文案的唯一实现是 ``media_info_restore_blocker``
+       （远程、没有身份的旧 Job、身份 ``path`` 不是现存文件）。
 
     严格只读：只做 ``valid_artifact_path``、``is_file`` 与第 1 步的源核验，不探测、不写盘。
     """
@@ -855,6 +881,25 @@ def transcription_repair_blocker(
     check = transcription_source_media_check(job) if source_check is None else source_check
     if check.reason is not None:
         return check.reason
+    return media_info_restore_blocker(job)
+
+
+def media_info_restore_blocker(job: Job) -> str | None:
+    """``media_info`` 失效且补不回时返回原因，否则 ``None``（**唯一**判定表与文案）。
+
+    ``transcription_repair_blocker`` 的第 2 步、渲染腿的 ``media_info_render_blocker``、
+    ``media_info_restorable`` 与 ``status`` 的 media_info 外层包装共用。纯字幕 Job 不需要它；
+    ``media_info`` 有效时无需补回；远程 Job 不就地补回；没有登记身份的旧 Job 无从核验源
+    文件（唯一的 size 证伪恰恰要用失效的 ``media_info``），补回会把被换掉的文件洗成新
+    基线；身份 ``path`` 不是现存文件时无从探测。报身份 ``path`` 而不是 ``job.input``：
+    relink 之后身份 ``path`` 才是核验过的新位置。
+
+    不看 ``source_cues``，也不看源是否已被换掉（那由源身份那套判定处理）。严格只读：只做
+    ``valid_artifact_path`` 与 ``is_file``，不探测、不写盘。
+    """
+
+    from xvt.recovery import valid_artifact_path
+
     if job.config.get("input_kind") == "subtitle":
         return None
     if valid_artifact_path(job, "media_info") is not None:
@@ -877,6 +922,81 @@ def transcription_repair_blocker(
             "把原文件放回该位置后重新运行 xvt status。"
         )
     return None
+
+
+def media_info_needed(job: Job, config: WorkflowConfig | None) -> bool:
+    """译文侧（``translation_source_media``）是否需要 ``media_info``。
+
+    纯字幕 Job 不需要；持久化了 ``burn_media`` 时 ``translation_source_media`` 直接探测它，
+    也不需要。其余为 True。转写腿不适用：它无论 ``burn_media`` 都要 ``media_info``。
+    """
+
+    if job.config.get("input_kind") == "subtitle":
+        return False
+    return not (config is not None and config.burn_media)
+
+
+def media_info_restorable(job: Job, source_check: LocalSourceCheck | None = None) -> bool:
+    """``media_info`` 失效、而 ``restore_media_info`` 能就地补回：唯一判定。
+
+    全部成立才为真：``media_info`` 失效；译文侧需要它（``media_info_needed``）；``source_cues``
+    有效（``resume_job`` 走 cues 有效分支补回的前提，``resume`` 出口依赖它）；
+    ``media_info_restore_blocker`` 为 ``None``；源身份判定没有命中（源已被换时不补回，交给
+    源身份那套判定）。廉价条件在前，源身份判定最后；调用方已算好时传入 ``source_check``
+    （``continue`` 传入口那次的结果），否则现算。
+
+    ``continue`` 的补回、``translation_source_media`` 的报错与 ``status`` 的外层包装共用。
+    严格只读。
+    """
+
+    from xvt.recovery import valid_artifact_path
+
+    if valid_artifact_path(job, "media_info") is not None:
+        return False
+    if not media_info_needed(job, get_workflow_config(job)):
+        return False
+    if valid_artifact_path(job, "source_cues") is None:
+        return False
+    if media_info_restore_blocker(job) is not None:
+        return False
+    check = local_source_media_check(job) if source_check is None else source_check
+    return check.reason is None
+
+
+def restore_media_info(job: Job, event_sink: EventSink | None) -> Path:
+    """对身份 ``path`` 重新探测，补回失效的 ``media.json``（**唯一**实现）。
+
+    ``resume_job`` 的 cues 有效分支与 ``continue`` 的渲染腿补回共用。前提由调用方的谓词
+    保证（``transcription_repair_blocker`` / ``media_info_restorable``：本地 Job、登记了身份、
+    身份 ``path`` 是现存文件），入口的源核验已证明这个文件就是登记时那个，随后的 rebind
+    已把身份元数据更新为当前值。探测前后各 ``stat`` 一次，都与身份的元数据四项比对：
+    「源核验 → 探测」整个区间被夹住，期间文件被动过就拒绝，不登记一份可能不属于原文件
+    的 ``media.json``。
+    """
+
+    identity = registered_local_source_identity(job)
+    if identity is None:  # 谓词已拒绝这种情形；防御调用方绕过谓词
+        raise ValueError("job has no valid media_info checkpoint; run the job again")
+    source = Path(identity["path"])
+    message = f"源文件在补回期间被修改或移走：{source}；请等文件写完后重新运行。"
+
+    def unchanged() -> bool:
+        try:
+            current = local_source_stat(source)
+        except OSError:
+            return False
+        return all(identity[field] == value for field, value in current.items())
+
+    if not unchanged():
+        raise UserInputError(message)
+    probed = probe_media(source)
+    if not unchanged():
+        raise UserInputError(message)
+    media_path = get_job_directory(job) / "artifacts" / "media.json"
+    media_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(media_path, asdict(probed))
+    add_artifact(job, "media_info", media_path, event_sink)
+    return media_path
 
 
 def rebind_local_source_identity(job: Job, check: LocalSourceCheck | None = None) -> bool:

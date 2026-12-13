@@ -384,6 +384,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
             # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             self._add_artifact(job, root, "subtitle_qa", '{"status":"pass","issues":[]}')
             self._add_artifact(job, root, "translated_cues")
             translated_report = self._add_artifact(
@@ -545,6 +548,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
             # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             self._add_artifact(job, root, "translated_cues")
             job_file = save_job(job)
 
@@ -566,6 +572,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
             # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -605,6 +614,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt；缺了它转写腿要修，而这个
             # 合成 Job 没有 media_info，status 会（如实）把必败的备选 continue 滤掉。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -659,6 +671,10 @@ class RecoveryTest(unittest.TestCase):
                     # 缺了它转写腿要修，而这个合成 Job 没有 media_info，status 会（如实）
                     # 改判 manual_fix。
                     self._add_artifact(job, root, "source_srt", content="1\n")
+                    # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回
+                    # （合成 Job 没有源身份），status 会（如实）改判 manual_fix
+                    # （MEDIA_INFO_RENDER_LEG_PLAN）。
+                    self._add_artifact(job, root, "media_info")
                     self._add_artifact(job, root, "translated_cues")
                     self._add_artifact(job, root, "translated_srt", content="1\n")
                     self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -709,6 +725,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
             # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             # 等待引导的前提是批次 manifest 有效；manifest 失效时按 F3 应给出可推进的
             # translate，而不是描述一次没有任何响应能回填的等待。
             self._add_artifact(job, root, "translation_batches")
@@ -735,6 +754,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
             # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             self._add_artifact(job, root, "translation_draft_cues")
             self._add_artifact(job, root, "translation_polish_batches")
             job.stages[StageName.TRANSLATE].status = StageStatus.AWAITING_INPUT
@@ -836,6 +858,9 @@ class RecoveryTest(unittest.TestCase):
             # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
             # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
             self._add_artifact(job, root, "source_srt", content="1\n")
+            # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+            # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+            self._add_artifact(job, root, "media_info")
             job_file = save_job(job)
 
             plan = build_recovery_plan(job_file)
@@ -1030,6 +1055,9 @@ class RecoveryTest(unittest.TestCase):
         # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
         # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
         self._add_artifact(job, root, "source_srt", content="1\n")
+        # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+        # 没有源身份），status 会（如实）改判 manual_fix（MEDIA_INFO_RENDER_LEG_PLAN）。
+        self._add_artifact(job, root, "media_info")
         self._add_artifact(job, root, "translated_cues")
         self._add_artifact(job, root, "translated_srt", content="1\n")
         self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -1609,6 +1637,10 @@ class QaBlockedAgentWaitRecoveryTest(unittest.TestCase):
         )
         source_srt = artifacts / "source.srt"
         source_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nS1\n", encoding="utf-8")
+        # 真实 Job 走到这一步必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job 没有
+        # 源身份），status 会（如实）滤掉必败的 retranslate-cues（MEDIA_INFO_RENDER_LEG_PLAN）。
+        media_info = artifacts / "media.json"
+        media_info.write_text("{}", encoding="utf-8")
         job.artifacts.extend(
             [
                 Artifact("source_cues", str(source_path), file_checksum(source_path)),
@@ -1617,6 +1649,7 @@ class QaBlockedAgentWaitRecoveryTest(unittest.TestCase):
                 # 源 QA 已通过的真实 Job 必有 checksum 有效的 source_srt；缺了它转写腿要修，
                 # 而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
                 Artifact("source_srt", str(source_srt), file_checksum(source_srt)),
+                Artifact("media_info", str(media_info), file_checksum(media_info)),
                 Artifact(
                     "translated_subtitle_qa",
                     str(translated_qa),

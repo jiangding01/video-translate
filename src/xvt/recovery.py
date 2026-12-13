@@ -776,13 +776,14 @@ def build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
         job = job_or_file if isinstance(job_or_file, Job) else load_job(job_or_file)
         base = _build_recovery_plan(job)
         base = _with_transcription_leg_check(job, base)
+        base = _with_media_info_check(job, base)
         return _with_local_source_check(job, base)
 
 
 def _manual_fix_without_commands(base: RecoveryPlan, reason: str) -> RecoveryPlan:
     """改判 ``manual_fix``：原因换成 ``reason``，按白名单清空命令与路径字段。
 
-    ``current_stage`` 等状态字段保留，与其他 ``manual_fix`` 分支一致。两层外层包装共用。
+    ``current_stage`` 等状态字段保留，与其他 ``manual_fix`` 分支一致。三层外层包装共用。
     """
 
     return replace(
@@ -798,6 +799,24 @@ def _manual_fix_without_commands(base: RecoveryPlan, reason: str) -> RecoveryPla
     )
 
 
+def _command_tokens(command: str | None) -> list[str] | None:
+    """推荐命令按 shell 规则切分；``tokens[1]`` 是命令动词。切不开或没有动词时返回 ``None``。
+
+    按动词判定命令的 helper（``_command_enters_transcription_repair`` 与
+    ``_command_reads_media_info``）共用这一份。
+    """
+
+    if not command:
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if len(tokens) < 2:
+        return None
+    return tokens
+
+
 def _command_enters_transcription_repair(command: str | None) -> bool:
     """按命令动词判定：照这条命令做，会不会进入 ``continue`` / ``resume`` 的转写腿修复。
 
@@ -806,18 +825,46 @@ def _command_enters_transcription_repair(command: str | None) -> bool:
     ``relink-*``、不带 ``--continue`` 的 ``apply`` 等）是真出口，不算。
     """
 
-    if not command:
-        return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return False
-    if len(tokens) < 2:
+    tokens = _command_tokens(command)
+    if tokens is None:
         return False
     verb = tokens[1]
     if verb in {"continue", "resume"}:
         return True
     return verb == "apply" and "--continue" in tokens[2:]
+
+
+# 照做不会读 media_info 的命令动词（docs/MEDIA_INFO_RENDER_LEG_PLAN.md 第 5 节）。``resume``
+# 自己会补回；``burn`` / ``preview`` 直接探测媒体；``apply-source-review-fixes`` 的源 QA 在
+# media_info 失效时降级而不失败。不在这里的一律算会读（``apply`` 按动词整体算会读）。
+_MEDIA_INFO_FREE_VERBS = frozenset(
+    {
+        "relink-burned-output",
+        "relink-source-media",
+        "drop-imported-translation",
+        "drop-source-revisions",
+        "rebuild-source",
+        "verify",
+        "burn",
+        "preview",
+        "build-translation-context",
+        "prepare-source-review",
+        "apply-source-review-fixes",
+        "resume",
+    }
+)
+
+
+def _command_reads_media_info(command: str | None) -> bool:
+    """按命令动词判定：照这条命令做，会不会读 ``media_info``（经译文 QA 上下文或直读）。"""
+
+    tokens = _command_tokens(command)
+    return tokens is not None and tokens[1] not in _MEDIA_INFO_FREE_VERBS
+
+
+def _command_verb(command: str | None) -> str | None:
+    tokens = _command_tokens(command)
+    return None if tokens is None else tokens[1]
 
 
 def _with_transcription_leg_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
@@ -885,6 +932,112 @@ def _with_transcription_leg_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
     if blocker is None:
         return base
     return _manual_fix_without_commands(base, blocker)
+
+
+_MEDIA_INFO_RESTORE_NOTE = "注意：media.json 已失效，先运行 resume 补回。"
+_MEDIA_INFO_UNRESTORABLE_NOTE = "注意：media.json 已失效且无法补回；译文侧原子命令将不可用。"
+
+
+def _with_media_info_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
+    """``media_info`` 失效、而译文侧需要它时，在内部判定的外层改写计划。
+
+    组合顺序 base → 转写腿包装 → 本包装 → 本地源身份包装。只处理 ``media_info`` 失效、
+    ``media_info_needed`` 为真、``source_cues`` 有效且转写腿不需要修的 Job（转写腿要修的交给
+    转写腿包装；远程下载中断时 cues 无效，原样返回）；E16 命中时原样返回（``continue``
+    先报 E16）。源已被换时既不可补回、``media_info_restore_blocker`` 也不看换源，原样返回，
+    交给外层的源身份包装。
+
+    1. workflow Job，``media_info_render_blocker`` 命中，base 是 retryable / awaiting_input：
+       改判 ``manual_fix``，原因用 blocker 文案、不给命令，与 ``continue`` 第五道同口径。
+    2. 补不回而 blocker 没命中：complete 保持、只加注；原子 Job 的 retryable / awaiting_input
+       base 推荐的 primary 会读 ``media_info`` 时改判 ``manual_fix``（原因为补不回的文案）。
+    3. 可补回（``media_info_restorable``）：complete 的 primary 由 ``verify``（会以退出码 5
+       失败）换成 ``resume``，category 不变；其余 base 在 primary / 前置 / 备选里有
+       ``continue`` 以外会读 ``media_info`` 的命令时，在前置首位插入 ``resume``（只有
+       ``continue`` 时不插：``continue`` 自己会补回）。
+    4. base 是 manual_fix：已给了专门的诊断与出口，**不改类别**。补不回时原因后追加 blocker
+       文案，并从 primary / 前置 / 备选里滤掉会读的命令（primary 被滤掉就置空）；可补回时
+       与规则 3 同样插入 ``resume``。
+
+    必须在 ``readonly_checksum_scope`` 之内调用。严格只读：不探测、不写盘。
+    """
+
+    from xvt.pipeline.common import (
+        media_info_needed,
+        media_info_restorable,
+        media_info_restore_blocker,
+        source_audio_missing_failure,
+    )
+
+    # 延迟导入，避开 workflow → recovery → workflow 的循环。
+    from xvt.workflow import media_info_render_blocker, transcription_leg_needs_repair
+
+    if valid_artifact_path(job, "media_info") is not None:
+        return base
+    config = get_workflow_config(job)
+    if not media_info_needed(job, config):
+        return base
+    if valid_artifact_path(job, "source_cues") is None or transcription_leg_needs_repair(job):
+        return base
+    if source_audio_missing_failure(job) is not None:
+        return base
+    commands = (base.primary_command, *base.prerequisite_commands, *base.alternative_commands)
+
+    if media_info_restorable(job):
+        resume = _job_command("resume", Path(base.job_file))
+        if base.category == "complete":
+            if _command_verb(base.primary_command) != "verify":
+                return base
+            return replace(
+                base,
+                reason=f"{base.reason}{_MEDIA_INFO_RESTORE_NOTE}",
+                primary_command=resume,
+            )
+        if base.category not in {"retryable", "awaiting_input", "manual_fix"}:
+            return base
+        if not any(
+            _command_reads_media_info(command) and _command_verb(command) != "continue"
+            for command in commands
+        ):
+            return base
+        return replace(
+            base,
+            reason=f"{base.reason}{_MEDIA_INFO_RESTORE_NOTE}",
+            prerequisite_commands=(resume, *base.prerequisite_commands),
+        )
+
+    blocker = media_info_restore_blocker(job)
+    if blocker is None:
+        return base
+    if base.category == "manual_fix":
+        return replace(
+            base,
+            reason=f"{base.reason}{blocker}",
+            primary_command=(
+                None if _command_reads_media_info(base.primary_command) else base.primary_command
+            ),
+            prerequisite_commands=tuple(
+                command
+                for command in base.prerequisite_commands
+                if not _command_reads_media_info(command)
+            ),
+            alternative_commands=tuple(
+                command
+                for command in base.alternative_commands
+                if not _command_reads_media_info(command)
+            ),
+        )
+    if base.category == "complete":
+        return replace(base, reason=f"{base.reason}{_MEDIA_INFO_UNRESTORABLE_NOTE}")
+    if base.category not in {"retryable", "awaiting_input"}:
+        return base
+    if config is not None:
+        if media_info_render_blocker(job, config) is None:
+            return base
+        return _manual_fix_without_commands(base, blocker)
+    if _command_reads_media_info(base.primary_command):
+        return _manual_fix_without_commands(base, blocker)
+    return base
 
 
 def _with_local_source_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
