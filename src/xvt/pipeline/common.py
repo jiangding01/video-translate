@@ -823,6 +823,62 @@ def transcription_source_media_check(job: Job) -> LocalSourceCheck:
     return result
 
 
+def transcription_repair_blocker(
+    job: Job, source_check: LocalSourceCheck | None = None
+) -> str | None:
+    """经 ``resume_job`` 的 cues 有效分支修转写腿会不会失败：会失败时返回原因，否则 ``None``。
+
+    **唯一**只读谓词，``status`` 的转写腿外层包装、``continue_entry_check`` 的第四道、
+    ``resume_job``（rebind 之前）三处共用同一句原因。适用前提是 ``source_cues`` 有效，也就是
+    ``continue`` 修转写腿时走 ``resume_job`` 的那条分支；前提不成立时返回 ``None``，cues 失效
+    的路径照旧由既有逻辑处理。不判断转写腿要不要修（``transcription_leg_needs_repair``）：
+    ``resume`` 在 cues 有效时无条件消费 ``media_info``，要不要修由 ``status`` / ``continue``
+    自己判。
+
+    按 ``resume_job`` 在这条分支上的拒绝链依次判定，返回第一个阻碍：
+
+    1. ``transcription_source_media_check`` 的原因：除身份 ``path`` 外还核对 ``job.input``，
+       ``status`` 的源身份外层看不到这一层。调用方已经算好这次核验时传入 ``source_check``，
+       不再重算（relink 到副本之后它每次都要整读 ``job.input``）；
+    2. ``media_info`` 失效且补不回：纯字幕 Job 不需要它；远程 Job 不就地补回；没有登记身份的
+       旧 Job 无从核验源文件（唯一的 size 证伪恰恰要用失效的 ``media_info``），补回会把被换掉
+       的文件洗成新基线；身份 ``path`` 不是现存文件时无从探测。报身份 ``path`` 而不是
+       ``job.input``：relink 之后身份 ``path`` 才是核验过的新位置。
+
+    严格只读：只做 ``valid_artifact_path``、``is_file`` 与第 1 步的源核验，不探测、不写盘。
+    """
+
+    from xvt.recovery import valid_artifact_path
+
+    if valid_artifact_path(job, "source_cues") is None:
+        return None
+    check = transcription_source_media_check(job) if source_check is None else source_check
+    if check.reason is not None:
+        return check.reason
+    if job.config.get("input_kind") == "subtitle":
+        return None
+    if valid_artifact_path(job, "media_info") is not None:
+        return None
+    if not _is_local_media_job(job):
+        return (
+            "远程 Job 的 media.json 已失效，无法就地补回；可以运行 rebuild-source --strategy asr "
+            "用已下载的媒体重建源时间轴（会失效旧译文），或新建 Job。"
+        )
+    identity = registered_local_source_identity(job)
+    if identity is None:
+        return (
+            "media.json 已失效，而这个 Job 没有登记源文件身份，无法确认源文件还是原来那个，"
+            "不能补回；rebuild-source 同样无法核验源文件，请用源文件新建 Job。"
+        )
+    source = Path(identity["path"])
+    if not source.is_file():
+        return (
+            f"源媒体 {source} 不是现存的文件，无法补回 media.json；"
+            "把原文件放回该位置后重新运行 xvt status。"
+        )
+    return None
+
+
 def rebind_local_source_identity(job: Job, check: LocalSourceCheck | None = None) -> bool:
     """内容未变而元数据变了时，把身份的元数据四项改写为当前值并落盘；改写了返回 True。
 

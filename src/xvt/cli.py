@@ -2302,11 +2302,12 @@ def _cmd_rebuild_source(arguments: argparse.Namespace) -> int:
 def _cmd_continue(arguments: argparse.Namespace) -> int:
     event_sink = _event_sink(arguments)
     if arguments.acknowledge_subtitle_review or arguments.acknowledge_translation_review:
-        # 确认记录（改 config、复位 stage）写在 continue_workflow 之前，而它入口的三道拒绝
-        # （本地源身份、E16、T7）在确认记录之后才判：先用同一份判定预判，拒绝时确认记录不写。
-        # 两种确认分别把字幕 QA（--acknowledge-subtitle-review）与 TRANSLATE 阶段
-        # （--acknowledge-translation-review）从等待 / 失败复位为 PENDING，都不改变三道判定的
-        # 输入（源身份、剩余工作、E16 标记、源侧修订），预判与随后的判定等价。
+        # 确认记录（改 config、复位 stage）写在 continue_workflow 之前，而它入口的四道拒绝
+        # （本地源身份、E16、T7、转写腿补不回）在确认记录之后才判：先用同一份判定预判，拒绝时
+        # 确认记录不写。两种确认分别把字幕 QA（--acknowledge-subtitle-review）与 TRANSLATE 阶段
+        # （--acknowledge-translation-review）从等待 / 失败复位为 PENDING，都不改变四道判定的
+        # 输入（源身份、剩余工作、E16 标记、源侧修订、源 cue / 源 SRT / 源选择 / media_info
+        # 的登记），预判与随后的判定等价。
         # 没有 workflow 配置的原子 Job 跳过预判、保持现状：先写确认记录，再由
         # continue_workflow 报「没有 workflow」。
         job_path = Path(arguments.job_file).expanduser().resolve()

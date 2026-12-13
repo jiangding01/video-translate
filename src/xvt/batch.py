@@ -224,15 +224,6 @@ def _record_artifacts(item: dict[str, Any]) -> None:
     item["artifacts"] = [artifact.path for artifact in job.artifacts if artifact.kind in reusable]
 
 
-# `plan_advance_steps` 不查这些 kind，但它们仍可能是用户交付物或有真实修复路径，
-# 因此「category == complete 时失效的一定是中间产物」这条性质对它们不成立：
-# `source_srt` 在纯转写批次（`--target-language` 非必填）里**就是**交付物，
-# 而 `continue_workflow` 对失效的 `source_srt` 有 `resume_job` 重建路径。
-# 这类 kind 失效时不能标 completed，要落到 continue 让它真的被修复，
-# 否则「已完成但成品不在」会变成另一种形态的死循环。
-_GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN = frozenset({"source_srt"})
-
-
 def _invalid_artifact_kinds(item: dict[str, Any]) -> set[str]:
     """返回该条目里缺失或 checksum 失效的 artifact kind。
 
@@ -336,43 +327,43 @@ def _process_item(
             category = _record_recovery(item)
             _record_artifacts(item)
             if category == "complete":
-                # category == "complete" 只可能由 plan_advance_steps 为空得出，而那要求
-                # 全部用户目标产物 checksum 有效（batch 条目必为端到端 Job）。因此这里
-                # 失效的通常只是中间 checkpoint（normalized_audio / word_transcript 等），
-                # 把已达成目标的条目改写成 failed 既不真实，也没有任何前进路径——
-                # 用户清磁盘删掉的恰恰是这类对成品毫无价值的大文件。例外见
-                # _GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN：那些 kind 落到下面的 continue 修复。
+                # category == "complete" 只可能由 plan_advance_steps 为空、且转写腿外层包装
+                # 不改判得出，而那要求全部用户目标产物 checksum 有效（batch 条目必为端到端
+                # Job）：`source_srt` 也在其内，它失效时外层包装已改判 retryable 或
+                # manual_fix（E16 例外在批处理里不可达：条目只来自本地目录，E16 只由远程下载
+                # 产生）。因此这里失效的只是中间 checkpoint（normalized_audio /
+                # word_transcript 等），把已达成目标的条目改写成 failed 既不真实，也没有任何
+                # 前进路径——用户清磁盘删掉的恰恰是这类对成品毫无价值的大文件。
                 invalid_kinds = _invalid_artifact_kinds(item)
-                if not invalid_kinds & _GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN:
-                    item["status"] = "completed"
-                    item["verification"] = (
-                        {"status": "degraded", "invalid_artifacts": sorted(invalid_kinds)}
-                        if invalid_kinds
-                        else None
+                item["status"] = "completed"
+                item["verification"] = (
+                    {"status": "degraded", "invalid_artifacts": sorted(invalid_kinds)}
+                    if invalid_kinds
+                    else None
+                )
+                if invalid_kinds:
+                    plan = item["recovery_plan"]
+                    plan["reason"] = (
+                        f"{plan.get('reason', '')}"
+                        "用户目标产物全部有效；以下中间产物已失效，不影响成品："
+                        f"{'、'.join(sorted(invalid_kinds))}；"
+                        "需要逐项审计时运行 xvt verify JOB。"
                     )
-                    if invalid_kinds:
-                        plan = item["recovery_plan"]
-                        plan["reason"] = (
-                            f"{plan.get('reason', '')}"
-                            "用户目标产物全部有效；以下中间产物已失效，不影响成品："
-                            f"{'、'.join(sorted(invalid_kinds))}；"
-                            "需要逐项审计时运行 xvt verify JOB。"
+                _write_batch(batch_file, batch)
+                if event_sink:
+                    event_sink(
+                        create_event(
+                            EventType.BATCH_ITEM_COMPLETED,
+                            batch_file=str(batch_file),
+                            input=item["input"],
+                            job_file=item["job_file"],
+                            index=index,
+                            total=len(batch["items"]),
+                            reused=True,
+                            verification=item["verification"],
                         )
-                    _write_batch(batch_file, batch)
-                    if event_sink:
-                        event_sink(
-                            create_event(
-                                EventType.BATCH_ITEM_COMPLETED,
-                                batch_file=str(batch_file),
-                                input=item["input"],
-                                job_file=item["job_file"],
-                                index=index,
-                                total=len(batch["items"]),
-                                reused=True,
-                                verification=item["verification"],
-                            )
-                        )
-                    return
+                    )
+                return
             if category in {"awaiting_input", "manual_fix", "unrecoverable"}:
                 status = "awaiting_input" if category == "awaiting_input" else "failed"
                 _mark_unfinished_item(

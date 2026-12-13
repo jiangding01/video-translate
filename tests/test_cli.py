@@ -103,6 +103,10 @@ class CliTest(unittest.TestCase):
         cues.write_text("[]", encoding="utf-8")
         source_cues = root / "source-cues.json"
         source_cues.write_text("[]", encoding="utf-8")
+        # 已烧录的真实 Job 必有 checksum 有效的 source_srt；缺了它转写腿要修，而这个合成 Job
+        # 没有 media_info，status 会（如实）把必败的备选 continue 滤掉。
+        source_srt = root / "source.srt"
+        source_srt.write_text("", encoding="utf-8")
         translated_srt = root / "translated.srt"
         translated_srt.write_text("", encoding="utf-8")
         bilingual_srt = root / "bilingual.srt"
@@ -119,6 +123,7 @@ class CliTest(unittest.TestCase):
         job.artifacts.extend(
             [
                 Artifact("source_cues", str(source_cues), file_checksum(source_cues)),
+                Artifact("source_srt", str(source_srt), file_checksum(source_srt)),
                 Artifact("translated_cues", str(cues), file_checksum(cues)),
                 Artifact("translated_srt", str(translated_srt), file_checksum(translated_srt)),
                 Artifact("bilingual_srt", str(bilingual_srt), file_checksum(bilingual_srt)),
@@ -2722,10 +2727,15 @@ class CliTest(unittest.TestCase):
             from xvt.models import Artifact
             from xvt.recovery import file_checksum
 
+            # 源 SRT 在源 QA 阻断时本就缺失，转写腿要修；真实 Job 此时有 checksum 有效的
+            # media_info，continue 才能经 resume_job 修它。缺了它 status 会（如实）改判 manual_fix。
+            media_info = artifacts / "media.json"
+            media_info.write_text("{}", encoding="utf-8")
             job.artifacts.extend(
                 [
                     Artifact("source_cues", str(cues), file_checksum(cues)),
                     Artifact("subtitle_qa", str(qa), file_checksum(qa)),
+                    Artifact("media_info", str(media_info), file_checksum(media_info)),
                 ]
             )
             job.stages[StageName.SUBTITLE_QA].status = StageStatus.FAILED

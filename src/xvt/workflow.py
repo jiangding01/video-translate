@@ -65,6 +65,7 @@ from xvt.pipeline import (
     source_audio_missing_failure,
     source_revisions_at_risk,
     source_selection_matches,
+    transcription_repair_blocker,
     translation_polish_satisfied,
     translation_progress_rebuildable,
     translation_source_media,
@@ -1897,11 +1898,12 @@ def run_workflow(
 
 
 def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> LocalSourceCheck:
-    """``continue`` 入口的三道拒绝判定，按序：本地源身份、E16、T7；放行时返回源身份判定结果。
+    """``continue`` 入口的四道拒绝判定，按序：本地源身份、E16、T7、转写腿补不回。
 
-    唯一实现，``continue_workflow`` 与 ``xvt continue --acknowledge-*``（写确认记录**之前**）
-    共用。严格只读：不写盘、不改 Job。``job_file`` 由调用方传入 resolve 之后的路径，T7 文案
-    里点名的就是它（函数内部改用 ``get_job_file(job)`` 的话，经软链访问时文案会变）。
+    放行时返回源身份判定结果。唯一实现，``continue_workflow`` 与
+    ``xvt continue --acknowledge-*``（写确认记录**之前**）共用。严格只读：不写盘、不改 Job。
+    ``job_file`` 由调用方传入 resolve 之后的路径，T7 文案里点名的就是它（函数内部改用
+    ``get_job_file(job)`` 的话，经软链访问时文案会变）。
 
     返回 ``LocalSourceCheck`` 而不是原因文案：``continue_workflow`` 随后的重新绑定要复用这次
     判定，否则源文件要整读两遍。完成态换源（没有剩余工作）放行，返回值的 ``reason`` 不为
@@ -1914,9 +1916,16 @@ def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> Lo
     # 只管本地 Job，与下面只管远程 Job 的 E16 互斥。
     # 判定与「还有没有工作」共用一份只读记忆化：烧录 Job 的指纹回退会再哈希源文件，
     # 同一次判定内不读两遍。调用方的重新绑定复用这次的结果，同样不再整读。
+    # 第四道（转写腿补不回）的谓词也在这个作用域里算，与源身份那道共用记忆化；按序在 T7
+    # 之后才抛。
     with readonly_checksum_scope():
         source_check = local_source_media_check(job)
         pending = source_check.reason is not None and workflow_has_pending_work(job, config)
+        repair_blocker = (
+            transcription_repair_blocker(job)
+            if not pending and transcription_leg_needs_repair(job)
+            else None
+        )
     if pending:
         raise UserInputError(str(source_check.reason))
     # E16：上一次下载拿到了无声视频而站点明明有音频。同一份格式清单交给 yt-dlp 结果
@@ -1937,6 +1946,12 @@ def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> Lo
             f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
             f"{shlex.quote(str(job_file))}，再重新运行 continue。"
         )
+    # 转写腿补不回：转写腿要修、source_cues 有效（continue_workflow 随后必走 resume_job 的
+    # cues 有效分支），而 media_info 失效且补不回，或 resume_job 入口的源核验（另核
+    # job.input）会拒绝。在 rebind 与任何写盘之前拒绝，原因与 status、resume 逐字相同；
+    # --acknowledge-* 的写前预判同样覆盖这一道（确认只改 config 与 stage，不改它的输入）。
+    if repair_blocker is not None:
+        raise UserInputError(repair_blocker)
     return source_check
 
 
@@ -1960,10 +1975,10 @@ def continue_workflow(
             )
         )
     try:
-        # 入口三道拒绝（本地源身份、E16、T7），之前只有 load_job 与 WORKFLOW_STARTED，
-        # 没有写盘，Job 一个字节都不改。在 try 里，照常发 WORKFLOW_FAILED。
+        # 入口四道拒绝（本地源身份、E16、T7、转写腿补不回），之前只有 load_job 与
+        # WORKFLOW_STARTED，没有写盘，Job 一个字节都不改。在 try 里，照常发 WORKFLOW_FAILED。
         source_check = continue_entry_check(job, config, path)
-        # 三道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用入口那次哈希。
+        # 四道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用入口那次哈希。
         # 完成态换源（reason 不为 None、但没有剩余工作）放行到这里，不能重新绑定。
         if source_check.reason is None:
             rebind_local_source_identity(job, source_check)

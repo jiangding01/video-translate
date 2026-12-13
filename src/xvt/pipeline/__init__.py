@@ -34,6 +34,7 @@ from xvt.pipeline.common import (
     resolved_translation_policy,
     source_audio_missing_failure,
     source_revisions_at_risk,
+    transcription_repair_blocker,
     translation_source_media,
 )
 from xvt.pipeline.context import TranslationContextResult, build_translation_context
@@ -195,6 +196,7 @@ __all__ = [
     "translation_progress_rebuildable",
     "translation_review_input_path",
     "translation_source_media",
+    "transcription_repair_blocker",
     "semantic_review_approved",
     "semantic_review_satisfied",
     "semantic_review_waiting",

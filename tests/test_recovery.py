@@ -240,6 +240,9 @@ class RecoveryTest(unittest.TestCase):
             root = Path(directory)
             job = create_job("/tmp/input.mp4", root, {"workflow": {}})
             self._add_artifact(job, root, "source_cues")
+            # 源 SRT 在源 QA 阻断时本就缺失，转写腿要修；真实 Job 此时有 checksum 有效的
+            # media_info，continue 才能经 resume_job 修它。缺了它 status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "media_info")
             job.stages[StageName.SUBTITLE_QA].status = StageStatus.FAILED
 
             plan = build_recovery_plan(save_job(job))
@@ -303,6 +306,10 @@ class RecoveryTest(unittest.TestCase):
                 job = create_job(f"/tmp/input-{index}.mp4", root / str(index), config)
                 self._add_artifact(job, Path(job.output_root), "source_cues")
                 self._add_artifact(job, Path(job.output_root), "subtitle_qa", source_report)
+                if index != 0:
+                    # 源 QA 阻断时真实媒体 Job 有 checksum 有效的 media_info；缺了它源 SRT 又
+                    # 缺失，转写腿外层包装会把计划改判成「补不回」的 manual_fix，遮住本例原意。
+                    self._add_artifact(job, Path(job.output_root), "media_info")
                 if index == 2:
                     self._add_artifact(
                         job,
@@ -314,6 +321,9 @@ class RecoveryTest(unittest.TestCase):
                 plan = build_recovery_plan(save_job(job))
                 self.assertEqual(plan.category, "manual_fix")
                 self.assertNotIn("rebuild-source", plan.primary_command or "")
+                if index == 1:
+                    self.assertIn("needs_review", plan.reason)
+                    self.assertIn("--acknowledge-subtitle-review", plan.primary_command or "")
 
     def test_local_burn_media_does_not_make_missing_source_rebuildable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -340,6 +350,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job("/tmp/input.mp4", root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": True}
             self._add_artifact(job, root, "source_cues")
+            # 源 SRT 在源 QA 阻断时本就缺失，转写腿要修；真实 Job 此时有 checksum 有效的
+            # media_info，continue 才能经 resume_job 修它。缺了它 status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "media_info")
             report = self._add_artifact(
                 job,
                 root,
@@ -368,6 +381,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job("/tmp/input.mp4", root)
             job.config["workflow"] = {"target_language": "zh-CN"}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "subtitle_qa", '{"status":"pass","issues":[]}')
             self._add_artifact(job, root, "translated_cues")
             translated_report = self._add_artifact(
@@ -426,6 +442,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job(str(media), root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": True}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -456,6 +475,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job(str(media), root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": True}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -491,6 +513,9 @@ class RecoveryTest(unittest.TestCase):
                 "burn_fingerprint": "stale-fingerprint",
             }
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -517,6 +542,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job("/tmp/input.mp4", root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": False}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translated_cues")
             job_file = save_job(job)
 
@@ -535,6 +563,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job("/tmp/input.mp4", root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": False}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -571,6 +602,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job(str(media), root, {})
             job.config["workflow"] = {"target_language": "zh-CN", "burn": True}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt；缺了它转写腿要修，而这个
+            # 合成 Job 没有 media_info，status 会（如实）把必败的备选 continue 滤掉。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translated_cues")
             self._add_artifact(job, root, "translated_srt", content="1\n")
             self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -621,6 +655,10 @@ class RecoveryTest(unittest.TestCase):
                         "translation_quality": "polished",
                     }
                     self._add_artifact(job, root, "source_cues")
+                    # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；
+                    # 缺了它转写腿要修，而这个合成 Job 没有 media_info，status 会（如实）
+                    # 改判 manual_fix。
+                    self._add_artifact(job, root, "source_srt", content="1\n")
                     self._add_artifact(job, root, "translated_cues")
                     self._add_artifact(job, root, "translated_srt", content="1\n")
                     self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -668,6 +706,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job("/tmp/input.mp4", root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": False}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             # 等待引导的前提是批次 manifest 有效；manifest 失效时按 F3 应给出可推进的
             # translate，而不是描述一次没有任何响应能回填的等待。
             self._add_artifact(job, root, "translation_batches")
@@ -691,6 +732,9 @@ class RecoveryTest(unittest.TestCase):
                 "translation_quality": "polished",
             }
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             self._add_artifact(job, root, "translation_draft_cues")
             self._add_artifact(job, root, "translation_polish_batches")
             job.stages[StageName.TRANSLATE].status = StageStatus.AWAITING_INPUT
@@ -789,6 +833,9 @@ class RecoveryTest(unittest.TestCase):
             job = create_job("/tmp/input.mp4", root)
             job.config["workflow"] = {"target_language": "zh-CN", "burn": True}
             self._add_artifact(job, root, "source_cues")
+            # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+            # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            self._add_artifact(job, root, "source_srt", content="1\n")
             job_file = save_job(job)
 
             plan = build_recovery_plan(job_file)
@@ -980,6 +1027,9 @@ class RecoveryTest(unittest.TestCase):
         job = create_job(str(media), root, {})
         job.config["workflow"] = {"target_language": "zh-CN", "burn": True}
         self._add_artifact(job, root, "source_cues")
+        # 走到这一步的真实 Job 必有 checksum 有效的 source_srt（转写腿已收尾）；缺了它转写腿
+        # 要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+        self._add_artifact(job, root, "source_srt", content="1\n")
         self._add_artifact(job, root, "translated_cues")
         self._add_artifact(job, root, "translated_srt", content="1\n")
         self._add_artifact(job, root, "bilingual_srt", content="1\n")
@@ -1557,11 +1607,16 @@ class QaBlockedAgentWaitRecoveryTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        source_srt = artifacts / "source.srt"
+        source_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nS1\n", encoding="utf-8")
         job.artifacts.extend(
             [
                 Artifact("source_cues", str(source_path), file_checksum(source_path)),
                 Artifact("translated_cues", str(translated_path), file_checksum(translated_path)),
                 Artifact("subtitle_qa", str(source_qa), file_checksum(source_qa)),
+                # 源 QA 已通过的真实 Job 必有 checksum 有效的 source_srt；缺了它转写腿要修，
+                # 而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+                Artifact("source_srt", str(source_srt), file_checksum(source_srt)),
                 Artifact(
                     "translated_subtitle_qa",
                     str(translated_qa),
