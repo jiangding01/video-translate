@@ -172,7 +172,7 @@ xvt continue JOB_FILE [--cookies-from-browser BROWSER] [--proxy URL]
 - 位置参数：`job_file`。
 - 远程重试：`--cookies-from-browser`、`--proxy`。
 - 人工确认：`--acknowledge-subtitle-review` 只确认当前 `needs_review` 字幕 QA；`--acknowledge-translation-review` 只确认当前译文语义报告。两者都不能绕过 error 级确定性 QA。
-- 本地源文件被原位换成内容不同的文件、且还有工作要做时，在写盘之前以退出码 2 拒绝；没有剩余工作时照旧报完成。
+- 本地源文件被原位换成内容不同的文件、且还有工作要做时，在写盘之前以退出码 2 拒绝；没有剩余工作时照旧报完成。带 `--acknowledge-*` 时，这道检查（连同 E16、源侧修订两道入口拒绝）在写入确认之前进行，被拒时确认不会写入。
 - 事件：`--events-jsonl`。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0（`awaiting_input` 是 Agent 协议的正常步骤，这是承诺不是疏漏）；需要脚本区分「完成」与「等待回填」时加上它，等待态返回退出码 10；旗标只改退出码，不发 `cli_failed`，Job / batch 状态与事件流完全不变。
 
@@ -600,6 +600,7 @@ xvt preview JOB_FILE [--cue ID | --start SECONDS] [--duration SECONDS]
 - 媒体与输出：`--media`、`--output`、`--software`、`--max-resolution`、`--target-font`、`--source-font`。省略的媒体、字体、编码、`--max-resolution` 沿用 Job 持久化的烧录目标，显式参数覆盖它。`--max-resolution N` 的含义同 `burn`（预览片段的短边不超过 N 像素）。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过与 `burn` 相同的 QA 门；`needs_review` 须已在端到端 Job 上确认。缺产物或 QA 未放行时以退出码 4（`workflow`）失败。
+- 本地源文件被原位换成内容不同的文件后，执行之前以退出码 2 拒绝、不写盘；`--media` 指定的是另一个文件时不拦。见[本地源文件被原位替换](#1-单命令完成翻译与烧录)。
 
 </details>
 
@@ -619,6 +620,7 @@ xvt burn JOB_FILE [--media PATH] [--output PATH] [--software] [--max-resolution 
 - 远程访问：`--cookies-from-browser`、`--proxy`。
 - 事件：`--events-jsonl`。
 - 前置条件：需要 checksum 有效的译文 cue 与译文 QA 报告，并通过 fail-closed 的译文 QA 门；`needs_review` 须已在端到端 Job 上经 `continue --acknowledge-subtitle-review` 确认。QA 门在远程媒体下载之前执行。
+- 本地源文件被原位换成内容不同的文件后，执行之前以退出码 2 拒绝、不写盘；`--media` 指定的是另一个文件时不拦。见[本地源文件被原位替换](#1-单命令完成翻译与烧录)。
 
 </details>
 
@@ -700,7 +702,9 @@ uv run --no-sync xvt run "https://www.youtube.com/watch?v=VIDEO_ID" \
 - 已经完成、没有剩余工作的 Job 保持 `complete`，`status` 只在原因后加注「交付物对应原文件」；`continue` 照旧报完成，`batch-continue` 照旧复用。
 - 出口：把原文件放回原路径后重新运行 `xvt status`；要处理新文件，请用它**新建 Job**。
 
-只 `touch`、`chmod`、不带 `-p` 的 `cp` 或用播放器打开过源文件（内容没变）不会被误判，只是之后的 `status` 要整读一遍源文件确认内容；下一次 `continue`、`resume`、`rebuild-source` 或 `batch-continue` 会把新的时间戳记回 Job，`status` 随之回到不读文件的快路径。**已知空窗**：`translate`、`apply`、`import-translation`、`burn`、`preview` 等原子命令暂不做这项检查，仍会按原文件的媒体信息运行（命令入口检查待后续版本）；`apply --continue` 与 `continue --acknowledge-*` 会先写入回填或确认，再在 `continue` 处被拒。换源之后请只用 `xvt status` 查看。
+只 `touch`、`chmod`、不带 `-p` 的 `cp` 或用播放器打开过源文件（内容没变）不会被误判，只是之后的 `status` 要整读一遍源文件确认内容；下一次 `continue`、`resume`、`rebuild-source`、`batch-continue`，或一条改写了 Job 的原子命令（见下）会把新的时间戳记回 Job，`status` 随之回到不读文件的快路径。
+
+**原子命令同样受这项检查**：换源之后，`translate`、`prepare-translation`、`import-translation`、`apply`（含 `--continue` 与 `--check`）及各 `apply-*`、`polish-translation`、`retranslate-cues`、`resegment-translation`、`set-max-resolution`、`acknowledge-translation-review`、`burn`、`preview` 在执行之前就以退出码 2 拒绝，不写盘、不调用翻译 API；已完成的 Job 也一样，因为这些命令会拿原文件的状态重做一部分工作。`status`、`verify`、`drop-*`、`relink-*`、`build-translation-context`、`prepare-source-review` 照常运行。`burn` / `preview` 用 `--media` 显式指定**另一个文件**时不拦；指向源文件本身（换个大小写、硬链接或符号链接也算）照样拦。注意这里判的是「是不是同一个文件」，不是「内容是否相同」：把新文件复制一份再传给 `--media` 不会被拦。
 
 普通运行无需额外参数即可在终端看到阶段进度。阶段切换会立即显示，下载、faster-whisper 转写和烧录会显示百分比、速度或剩余时间，MLX Whisper 会显示已运行时长，翻译会显示当前批次。进度写入 stderr，最终 Job 和产物路径仍写入 stdout，现有脚本可以继续读取路径。
 

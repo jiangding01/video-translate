@@ -9,6 +9,11 @@
 - ``continue`` 的源变化门、``resume`` / ``rebuild-source`` 的入口拒绝、重新绑定的时机；
 - ``relink-source-media`` 同步身份与批处理语义。
 
+PR2（docs/LOCAL_SOURCE_CLI_GATE_PLAN.md「测试」2–10）：CLI 命令入口门（受限命令换源后在分派
+之前以退出码 2 拒绝、零写盘）、``burn`` / ``preview`` 的 ``--media`` 豁免、正常返回后的重新
+绑定、``continue --acknowledge-*`` 写确认记录之前的预判。命令表守卫（测试 1）在
+``tests/test_cli_command_tables.py``。
+
 **媒体探测真跑**：媒体由 ``make_lavfi_media`` 现造，ffprobe、ffmpeg 不打桩。ASR 与翻译一律
 绕开：Job 带用户字幕（``--subtitles``）或用 Agent 模式停在等待；批处理用例只把
 ``transcribe_audio``（模型调用）桩成固定结果，规范化音频照常由 ffmpeg 真跑落盘。
@@ -41,11 +46,17 @@ import xvt.pipeline.common as common
 import xvt.recovery
 from xvt.batch import continue_batch, run_batch
 from xvt.checksums import file_checksum as content_checksum
-from xvt.cli import main
-from xvt.errors import UserInputError
+from xvt.cli import (
+    _SOURCE_IDENTITY_EXEMPT_COMMANDS,
+    _SOURCE_IDENTITY_GATED_COMMANDS,
+    _SOURCE_IDENTITY_SELF_GUARDED_COMMANDS,
+    main,
+)
+from xvt.errors import SOURCE_AUDIO_MISSING_MARKER, ExitCode, UserInputError
 from xvt.job_store import create_job, get_job_file, load_job, save_job
+from xvt.locking import job_lock
 from xvt.media import probe_media
-from xvt.models import Artifact, Job, Transcript, Word
+from xvt.models import Artifact, Job, StageName, StageStatus, Transcript, Word
 from xvt.pipeline import rebuild_source, resume_job
 from xvt.recovery import build_recovery_plan, valid_artifact_path
 from xvt.workflow import WorkflowOptions, continue_workflow, relink_source_media
@@ -90,6 +101,16 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
         str(path.relative_to(directory)): path.read_bytes()
         for path in sorted(directory.rglob("*"))
         if path.is_file()
+    }
+
+
+def _job_snapshot(job_file: Path) -> dict[str, bytes]:
+    """Job 目录的字节快照，排除 ``.xvt.lock``（取锁会写 pid，既有行为，方案 L3）。"""
+
+    return {
+        name: data
+        for name, data in _snapshot(job_file.parent).items()
+        if Path(name).name != ".xvt.lock"
     }
 
 
@@ -1137,6 +1158,801 @@ class BatchTest(_Fixtures):
         self.assertEqual(rebound["sha256"], identity["sha256"])
         self.assertEqual(rebound["mtime_ns"], media.stat().st_mtime_ns)
         self.assertNotIn(_NOTE, self._item(batch_file)["recovery_plan"]["reason"])
+
+
+# ---------------------------------------------------------------------------
+# PR2：CLI 命令入口门（docs/LOCAL_SOURCE_CLI_GATE_PLAN.md「测试」2–10）
+# ---------------------------------------------------------------------------
+
+_LONG_TRANSLATED_SRT = (
+    "1\n00:00:00,200 --> 00:00:01,500\n"
+    "你好这一行译文被故意写得非常非常长用来触发显示宽度复核从而让译文 QA 停在人工确认上"
+    "而且还要更长更长更长\n"
+)
+# 换源之后受限命令一律不得调用翻译提供方或 ASR（「被调用即失败」，打桩点在调用点上）。
+_PROVIDER_FORBIDDEN = {
+    "xvt.pipeline.translation.resolve_provider": "provider must not be resolved",
+    "xvt.pipeline.translation.translate_batch": "provider must not be called",
+    "xvt.translation_provider.urlopen": "no network",
+    "xvt.pipeline.transcription.local.transcribe_audio": "ASR must not run",
+}
+# 受限命令的最小参数：只需 argparse 接受，门在分派之前判定。键是**手写**的 17 条，不从
+# cli 的表里取：命令被从受限表删掉或挪进豁免表时，这里照旧期望它被拒绝而变红。
+_GATED_ARGV: dict[str, tuple[str, ...]] = {
+    "apply": ("{job}", "{response}"),
+    "apply-translation": ("{job}", "{response}", "--target-language", "zh-CN"),
+    "import-translation": ("{job}", "{translated}", "--target-language", "zh-CN"),
+    "prepare-translation": ("{job}", "--source-language", "en", "--target-language", "zh-CN"),
+    "translate": ("{job}", "--target-language", "zh-CN", "--provider", "agent"),
+    "polish-translation": ("{job}",),
+    "apply-polish-translation": ("{job}", "{response}"),
+    "apply-semantic-review": ("{job}", "{response}"),
+    "retranslate-cues": ("{job}", "--cue", "1", "--target-language", "zh-CN"),
+    "apply-cue-retranslation": (
+        "{job}",
+        "{response}",
+        "--cue",
+        "1",
+        "--target-language",
+        "zh-CN",
+    ),
+    "apply-translation-review-fixes": ("{job}", "{response}"),
+    "apply-source-review-fixes": ("{job}", "{response}"),
+    "resegment-translation": ("{job}",),
+    "set-max-resolution": ("{job}", "144"),
+    "acknowledge-translation-review": ("{job}",),
+    "burn": ("{job}",),
+    "preview": ("{job}",),
+}
+# 同一命令的其它入口形态：不取锁的只读预检，以及 apply 之后接着 continue。
+_GATED_VARIANTS: tuple[tuple[str, ...], ...] = (
+    ("apply", "{job}", "{response}", "--check"),
+    ("apply", "{job}", "{response}", "--continue"),
+    ("apply-translation-review-fixes", "{job}", "{response}", "--check"),
+)
+# 豁免与自守命令（同样手写 11 条）：换源后门不拦，照常分派。
+_UNGATED_ARGV: dict[str, tuple[str, ...]] = {
+    "status": ("{job}",),
+    "verify": ("{job}",),
+    "relink-burned-output": ("{job}", "{media}"),
+    "relink-source-media": ("{job}", "{media}"),
+    "drop-imported-translation": ("{job}",),
+    "drop-source-revisions": ("{job}",),
+    "build-translation-context": ("{job}",),
+    "prepare-source-review": ("{job}", "--cue", "1"),
+    "continue": ("{job}",),
+    "resume": ("{job}",),
+    "rebuild-source": ("{job}", "--strategy", "asr"),
+}
+
+
+def _translation_response(job_file: Path, path: Path) -> Path:
+    """按当前 Agent 翻译 manifest 生成一份合法回填响应。"""
+
+    manifest_path = valid_artifact_path(load_job(job_file), "translation_batches")
+    assert manifest_path is not None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    items = [
+        {"id": item["id"], "text": f"译文第{item['id']}句。"}
+        for batch in manifest["batches"]
+        for item in batch["items"]
+    ]
+    path.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _jsonl_events(*argv: str) -> tuple[int, list[dict[str, Any]]]:
+    out = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        code = main(list(argv))
+    return code, [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+
+class _GateFixtures(_Fixtures):
+    def setUp(self) -> None:
+        super().setUp()
+        self.response = self.root / "response.json"
+        self.response.write_text("{}", encoding="utf-8")
+
+    def _argv(self, template: tuple[str, ...], job_file: Path) -> list[str]:
+        values = {
+            "job": str(job_file),
+            "response": str(self.response),
+            "translated": str(self.translated),
+            "media": str(self.media),
+        }
+        return [part.format(**values) for part in template]
+
+    def _agent_job(self, *extra: str) -> Path:
+        return self._run("--target-language", "zh-CN", "--provider", "agent", *extra)
+
+    def _imported_job(self) -> Path:
+        return self._run(
+            "--translation-subtitles", str(self.translated), "--target-language", "zh-CN"
+        )
+
+    def _dispatch(self, *argv: str) -> tuple[int, str, int]:
+        """替换 ``_run_command`` 跑一条命令：返回退出码、输出与分派次数。"""
+
+        with patch("xvt.cli._run_command", return_value=0) as dispatch:
+            code, text = _cli(*argv)
+        return code, text, dispatch.call_count
+
+    def _assert_refused(self, job_file: Path, *argv: str, forbidden: dict[str, str]) -> str:
+        """真实 CLI：退出码 2、报源已变化、Job 目录字节不变，被禁的调用点一次都没碰。"""
+
+        before = _job_snapshot(job_file)
+        with ExitStack() as stack:
+            for target, message in {**_PROVIDER_FORBIDDEN, **forbidden}.items():
+                stack.enter_context(patch(target, side_effect=AssertionError(message)))
+            code, text = _cli(*argv)
+        self.assertEqual(code, 2, text)
+        self.assertIn(_CHANGED, text)
+        self.assertEqual(_job_snapshot(job_file), before)
+        return text
+
+
+class CliGateRefusalTest(_GateFixtures):
+    """方案测试 2、3：受限命令换源后在分派之前拒绝，零写盘、零 provider 调用。"""
+
+    def test_gated_argv_table_matches_the_cli_table(self) -> None:
+        self.assertEqual(set(_GATED_ARGV), set(_SOURCE_IDENTITY_GATED_COMMANDS))
+        self.assertEqual(
+            set(_UNGATED_ARGV),
+            set(_SOURCE_IDENTITY_EXEMPT_COMMANDS | _SOURCE_IDENTITY_SELF_GUARDED_COMMANDS),
+        )
+
+    def test_every_gated_command_is_refused_before_dispatch(self) -> None:
+        job_file = self._run()
+        self._swap_longer()
+        before = _job_snapshot(job_file)
+        templates = [(command, *argv) for command, argv in sorted(_GATED_ARGV.items())]
+        for template in [*templates, *_GATED_VARIANTS]:
+            with self.subTest(argv=template):
+                with patch(
+                    "xvt.cli._run_command", side_effect=AssertionError("dispatched")
+                ) as dispatch:
+                    code, text = _cli(*self._argv(template, job_file))
+                self.assertEqual(code, 2, text)
+                self.assertIn(_CHANGED, text)
+                self.assertEqual(dispatch.call_count, 0)
+                self.assertEqual(_job_snapshot(job_file), before)
+
+    def test_control_gated_commands_reach_dispatch_when_the_source_is_unchanged(self) -> None:
+        """对照：源没换时同一组参数都分派到命令（证明替换的 ``_run_command`` 生效）。"""
+
+        job_file = self._run()
+        templates = [(command, *argv) for command, argv in sorted(_GATED_ARGV.items())]
+        for template in [*templates, *_GATED_VARIANTS]:
+            with self.subTest(argv=template):
+                code, text, calls = self._dispatch(*self._argv(template, job_file))
+                self.assertEqual(code, 0, text)
+                self.assertEqual(calls, 1)
+
+    def test_ungated_commands_reach_dispatch_after_a_swap(self) -> None:
+        """豁免与自守命令换源后门不拦（``continue`` 挪进受限表时这里变红）。"""
+
+        job_file = self._run()
+        self._swap_longer()
+        for command, argv in sorted(_UNGATED_ARGV.items()):
+            with self.subTest(command=command):
+                code, text, calls = self._dispatch(command, *self._argv(argv, job_file))
+                self.assertEqual(code, 0, text)
+                self.assertEqual(calls, 1)
+
+    def test_real_commands_on_an_agent_job_are_refused(self) -> None:
+        """调研实测的空窗：``translate --provider agent``、``prepare-translation``、
+        ``import-translation``、``apply``（含 ``--continue``）在旧代码上换源后照常改写 Job。"""
+
+        job_file = self._agent_job()
+        response = _translation_response(job_file, self.root / "agent-response.json")
+        self._swap_longer()
+        forbidden = {
+            "xvt.cli.prepare_agent_translation": "prepare must not run",
+            "xvt.cli.run_translation": "translate must not run",
+            "xvt.cli.apply_subtitle_translation": "import must not run",
+            "xvt.cli.apply_agent_translation": "apply must not run",
+            "xvt.cli.continue_workflow": "continue must not run",
+            "xvt.cli.resegment_translation": "resegment must not run",
+        }
+        job = str(job_file)
+        for argv in (
+            ("translate", job, "--target-language", "zh-CN", "--provider", "agent"),
+            ("prepare-translation", job, "--source-language", "en", "--target-language", "zh-CN"),
+            ("import-translation", job, str(self.translated), "--target-language", "zh-CN"),
+            ("apply", job, str(response)),
+            ("apply", job, str(response), "--continue"),
+            ("resegment-translation", job),
+        ):
+            with self.subTest(argv=argv[0:1] + argv[2:]):
+                self._assert_refused(job_file, *argv, forbidden=forbidden)
+
+    def test_control_agent_job_commands_write_when_the_source_is_unchanged(self) -> None:
+        """对照：源没换时同样的命令确实改写 Job（零写盘断言不是因为命令本来就不写）。"""
+
+        job = str(self._agent_job())
+        for argv in (
+            ("translate", job, "--target-language", "zh-CN", "--provider", "agent"),
+            ("prepare-translation", job, "--source-language", "en", "--target-language", "zh-CN"),
+            ("import-translation", job, str(self.translated), "--target-language", "zh-CN"),
+        ):
+            with self.subTest(command=argv[0]):
+                before = _job_snapshot(Path(job))
+                code, text = _cli(*argv)
+                self.assertEqual(code, 0, text)
+                self.assertNotEqual(_job_snapshot(Path(job)), before)
+
+    def test_set_max_resolution_is_refused(self) -> None:
+        control_source = self.root / "control.mp4"
+        shutil.copy2(self.media, control_source)
+        job_file = self._agent_job("--burn")
+        control = self._run(
+            "--target-language", "zh-CN", "--provider", "agent", "--burn", media=control_source
+        )
+        self._swap_longer()
+        self._assert_refused(job_file, "set-max-resolution", str(job_file), "144", forbidden={})
+
+        # 对照：源没换的 Job 上同一条命令照常写入。
+        before = control.read_bytes()
+        code, text = _cli("set-max-resolution", str(control), "144")
+        self.assertEqual(code, 0, text)
+        self.assertNotEqual(control.read_bytes(), before)
+
+    def test_translated_job_commands_are_refused(self) -> None:
+        job_file = self._imported_job()
+        self._swap_longer()
+        forbidden = {
+            "xvt.cli.burn_translated_job": "must not burn",
+            "xvt.cli.preview_translated_job": "must not preview",
+            "xvt.cli.acknowledge_translation_review": "must not acknowledge",
+        }
+        for argv in (
+            ("acknowledge-translation-review", str(job_file)),
+            ("burn", str(job_file)),
+            ("preview", str(job_file)),
+        ):
+            with self.subTest(command=argv[0]):
+                self._assert_refused(job_file, *argv, forbidden=forbidden)
+
+    def test_control_burn_and_preview_patches_are_reached(self) -> None:
+        """对照：源没换时 ``burn`` / ``preview`` 走到被替换的调用点。"""
+
+        job_file = self._imported_job()
+        for command, target in (
+            ("burn", "xvt.cli.burn_translated_job"),
+            ("preview", "xvt.cli.preview_translated_job"),
+        ):
+            with self.subTest(command=command):
+                with patch(target, side_effect=AssertionError(f"{command} reached")):
+                    with self.assertRaisesRegex(AssertionError, f"{command} reached"):
+                        _cli(command, str(job_file))
+
+    def test_gate_runs_after_the_job_lock(self) -> None:
+        """门在取锁之后：别的进程持有 Job 锁时报锁冲突（7），不是源已变化（2）。"""
+
+        job_file = self._run()
+        self._swap_longer()
+        with job_lock(job_file):
+            code, text = _cli("translate", str(job_file), "--target-language", "zh-CN")
+        self.assertEqual(code, ExitCode.LOCKED, text)
+        self.assertNotIn(_CHANGED, text)
+
+    def test_refusal_output_carries_the_recovery_plan(self) -> None:
+        """方案测试 5：失败输出与 ``continue`` 被拒时一致。"""
+
+        job_file = self._agent_job()
+        self._swap_longer()
+        argv = ("translate", str(job_file), "--target-language", "zh-CN", "--provider", "agent")
+        code, text = _cli(*argv)
+        self.assertEqual(code, 2, text)
+        self.assertIn("任务失败：", text)
+        self.assertIn(_CHANGED, text)
+        self.assertIn(f"任务文件: {job_file.resolve()}", text)
+        self.assertIn("恢复建议：", text)
+
+        code, events = _jsonl_events(*argv, "--events-jsonl")
+        self.assertEqual(code, 2)
+        failed = events[-1]
+        self.assertEqual(failed["type"], "cli_failed")
+        self.assertIn(_CHANGED, failed["data"]["error"]["message"])
+        self.assertEqual(failed["data"]["recovery_plan"]["category"], "manual_fix")
+
+        # set-max-resolution 没有 --events-jsonl：同样是人读的失败格式。
+        burn_source = make_lavfi_media(self.root / "burn-source.mp4", audio=True)
+        burn_job = self._run(
+            "--target-language", "zh-CN", "--provider", "agent", "--burn", media=burn_source
+        )
+        shutil.copyfile(self.longer, burn_source)
+        code, text = _cli("set-max-resolution", str(burn_job), "144")
+        self.assertEqual(code, 2, text)
+        self.assertIn("任务失败：", text)
+        self.assertIn(f"任务文件: {burn_job.resolve()}", text)
+
+
+class CliGateBoundaryTest(_GateFixtures):
+    """方案测试 4：``--media`` 豁免、豁免命令真跑、``job.json`` 读不出、远程与纯字幕 Job。"""
+
+    def test_media_naming_another_file_is_exempt(self) -> None:
+        job_file = self._imported_job()
+        self._swap_longer()
+        other = self.root / "other.mp4"
+        shutil.copyfile(self.longer, other)
+        for command in ("burn", "preview"):
+            with self.subTest(command=command):
+                code, text, calls = self._dispatch(command, str(job_file), "--media", str(other))
+                self.assertEqual(code, 0, text)
+                self.assertEqual(calls, 1)
+
+    def test_media_naming_the_source_under_any_spelling_is_still_judged(self) -> None:
+        job_file = self._imported_job()
+        self._swap_longer()
+        hardlink = self.root / "hardlink.mp4"
+        os.link(self.media, hardlink)
+        symlink = self.root / "symlink.mp4"
+        symlink.symlink_to(self.media)
+        spellings = {
+            "original": str(self.media),
+            "hardlink": str(hardlink),
+            "symlink": str(symlink),
+            "home": "~/input.mp4",
+            "empty": "",
+            # samefile 出错（文件不存在）：不豁免、照常判定（第二轮 N1）。
+            "missing": str(self.root / "missing.mp4"),
+        }
+        upper = self.media.with_name(self.media.name.upper())
+        if upper.exists():  # 大小写不敏感的文件系统（macOS 默认 APFS）
+            spellings["case"] = str(upper)
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            for name, media in spellings.items():
+                for command in ("burn", "preview"):
+                    with self.subTest(spelling=name, command=command):
+                        code, text, calls = self._dispatch(command, str(job_file), "--media", media)
+                        self.assertEqual(code, 2, text)
+                        self.assertIn(_CHANGED, text)
+                        self.assertEqual(calls, 0)
+
+    def test_legacy_job_compares_media_with_the_job_input(self) -> None:
+        job_file = self._imported_job()
+        job = load_job(job_file)
+        del job.config[LOCAL_SOURCE_IDENTITY_KEY]
+        save_job(job)
+        self._swap_longer()  # 旧 Job：media_info 记的 size 证伪
+        other = self.root / "other.mp4"
+        shutil.copyfile(self.longer, other)
+        code, text, calls = self._dispatch("burn", str(job_file), "--media", str(other))
+        self.assertEqual((code, calls), (0, 1), text)
+        code, text, calls = self._dispatch("burn", str(job_file), "--media", job.input)
+        self.assertEqual((code, calls), (2, 0), text)
+        self.assertIn(_CHANGED, text)
+
+    def test_exempt_commands_really_run_after_a_swap(self) -> None:
+        job_file = self._run()
+        self._swap_longer()
+        for argv in (
+            ("verify", str(job_file)),
+            ("build-translation-context", str(job_file)),
+            ("prepare-source-review", str(job_file), "--cue", "1"),
+        ):
+            with self.subTest(command=argv[0]):
+                code, text = _cli(*argv)
+                self.assertEqual(code, 0, text)
+        self.assertIsNotNone(valid_artifact_path(load_job(job_file), "translation_context"))
+
+    def test_unreadable_job_file_reports_the_commands_own_error(self) -> None:
+        """``job.json`` 读不出时门不出声：``apply`` 先读响应文件，报的仍是它自己的错。"""
+
+        broken = self.root / "broken"
+        broken.mkdir()
+        job_file = broken / "job.json"
+        missing_response = self.root / "missing-response.json"
+        for content in ("{", "[]", "{}"):
+            with self.subTest(content=content):
+                job_file.write_text(content, encoding="utf-8")
+                code, text = _cli("apply", str(job_file), str(missing_response))
+                self.assertEqual(code, 2, text)
+                self.assertIn("cannot read response file", text)
+
+    def test_remote_and_subtitle_jobs_pass_the_gate(self) -> None:
+        identity = common.local_source_identity_record(self.media)
+        remote = create_job("https://media.example.com/watch/x", self.root / "work", {})
+        remote.config[LOCAL_SOURCE_IDENTITY_KEY] = identity
+        save_job(remote)
+        output = self.root / "out-subtitle"
+        code, text = _cli("run", str(self.subtitles), "--language", "en", "--output", str(output))
+        self.assertEqual(code, 0, text)
+        (subtitle_file,) = _job_files(output)
+        subtitle = load_job(subtitle_file)
+        subtitle.config[LOCAL_SOURCE_IDENTITY_KEY] = identity
+        save_job(subtitle)
+        self._swap_longer()
+        for job_file in (get_job_file(remote), subtitle_file):
+            with self.subTest(job=job_file.parent.name):
+                code, text, calls = self._dispatch(
+                    "translate", str(job_file), "--target-language", "zh-CN"
+                )
+                self.assertEqual((code, calls), (0, 1), text)
+
+
+class CliGateRebindTest(_GateFixtures):
+    """方案测试 6、7、8：``--check``、正常返回后的重新绑定、命令内部拒绝时不重新绑定。"""
+
+    def _identity(self, job_file: Path) -> dict[str, Any]:
+        return dict(load_job(job_file).config[LOCAL_SOURCE_IDENTITY_KEY])
+
+    def _assert_rebound(self, job_file: Path, original: dict[str, Any]) -> None:
+        rebound = self._identity(job_file)
+        stat = self.media.stat()
+        self.assertEqual(rebound["sha256"], original["sha256"])
+        self.assertEqual(rebound["path"], original["path"])
+        self.assertEqual(rebound["mtime_ns"], stat.st_mtime_ns)
+        self.assertEqual(rebound["ctime_ns"], stat.st_ctime_ns)
+        self.assertNotEqual(rebound["mtime_ns"], original["mtime_ns"])
+
+    def test_apply_check_passes_a_touched_source_without_writing(self) -> None:
+        job_file = self._run()
+        code, text = _cli("prepare-source-review", str(job_file), "--cue", "1")
+        self.assertEqual(code, 0, text)
+        (template,) = (job_file.parent / "review").glob("source-review-*.json")
+        revision = json.loads(template.read_text(encoding="utf-8"))
+        revision["items"][0]["text"] = "Hello, world."
+        template.write_text(json.dumps(revision), encoding="utf-8")
+        _touch(self.media)
+        self.assertIsNotNone(common.local_source_media_check(load_job(job_file)).rebind)
+
+        before = _job_snapshot(job_file)
+        code, text = _cli("apply", str(job_file), str(template), "--check")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(_job_snapshot(job_file), before)
+
+        self._swap_longer()
+        code, text = _cli("apply", str(job_file), str(template), "--check")
+        self.assertEqual(code, 2, text)
+        self.assertIn(_CHANGED, text)
+        self.assertEqual(_job_snapshot(job_file), before)
+
+    def test_check_never_rebinds_even_when_the_command_writes(self) -> None:
+        """``--check`` 不重新绑定：替身命令改写了 ``job.json`` 也不行。
+
+        对照：不带 ``--check`` 时同一个替身会触发重新绑定。
+        """
+
+        job_file = self._run()
+        original = self._identity(job_file)
+        _touch(self.media)
+
+        def write_job(parsed: Any) -> int:
+            job = load_job(parsed.job_file)
+            job.config["written_by_command"] = parsed.check
+            save_job(job)
+            return 0
+
+        argv = ("apply", str(job_file), str(self.response))
+        with patch("xvt.cli._run_command", side_effect=write_job):
+            self.assertEqual(_cli(*argv, "--check")[0], 0)
+        self.assertEqual(self._identity(job_file), original)
+        self.assertTrue(load_job(job_file).config["written_by_command"])
+
+        with patch("xvt.cli._run_command", side_effect=write_job):
+            self.assertEqual(_cli(*argv)[0], 0)
+        self._assert_rebound(job_file, original)
+        self.assertFalse(load_job(job_file).config["written_by_command"])
+
+    def test_writing_command_rebinds_and_keeps_its_own_write(self) -> None:
+        job_file = self._agent_job("--burn")
+        original = self._identity(job_file)
+        _touch(self.media)
+        argv = ("set-max-resolution", str(job_file), "144")
+
+        with _SourceHashCounter(self.media) as counter:
+            code, text = _cli(*argv)
+        self.assertEqual(code, 0, text)
+        # 门那一次哈希交给重新绑定复用，不读第二遍。
+        self.assertEqual(counter.calls, 1)
+        self._assert_rebound(job_file, original)
+        # 重新 load_job 之后才改写：命令自己写下的上限仍在。
+        self.assertEqual(load_job(job_file).config["workflow"]["max_resolution"], 144)
+
+        # 第二次同样的命令（no-op）：快路径命中，源文件一次都不整读。
+        with _SourceHashCounter(self.media) as counter:
+            code, text = _cli(*argv)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(counter.calls, 0)
+
+    def test_agent_command_rebinds_after_writing(self) -> None:
+        """不调 provider 的翻译侧受限命令同样在写入之后重新绑定。"""
+
+        job_file = self._agent_job()
+        original = self._identity(job_file)
+        _touch(self.media)
+        code, text = _cli(
+            "prepare-translation",
+            str(job_file),
+            "--source-language",
+            "en",
+            "--target-language",
+            "zh-CN",
+        )
+        self.assertEqual(code, 0, text)
+        self._assert_rebound(job_file, original)
+        self.assertIsNotNone(valid_artifact_path(load_job(job_file), "translation_batches"))
+
+    def test_command_refused_inside_does_not_rebind(self) -> None:
+        """方案测试 7、8（假设二）：命令内部拒绝（以异常出口）时不重新绑定。"""
+
+        job_file = self._agent_job()
+        invalid = self.root / "invalid.json"
+        invalid.write_text(json.dumps({"items": [{"id": 99, "text": "x"}]}), encoding="utf-8")
+        _touch(self.media)
+        self.assertIsNotNone(common.local_source_media_check(load_job(job_file)).rebind)
+
+        before = job_file.read_bytes()
+        code, text = _cli("apply", str(job_file), str(invalid))
+        self.assertEqual(code, 2, text)
+        self.assertIn("cover the requested cue ids", text)
+        self.assertEqual(job_file.read_bytes(), before)
+
+    def test_command_that_raises_after_writing_does_not_rebind(self) -> None:
+        job_file = self._run()
+        original = self._identity(job_file)
+        _touch(self.media)
+
+        def write_then_fail(parsed: Any) -> int:
+            job = load_job(parsed.job_file)
+            job.config["written_by_command"] = True
+            save_job(job)
+            raise UserInputError("refused inside the command")
+
+        with patch("xvt.cli._run_command", side_effect=write_then_fail):
+            code, text = _cli("apply", str(job_file), str(self.response))
+        self.assertEqual(code, 2, text)
+        self.assertTrue(load_job(job_file).config["written_by_command"])
+        self.assertEqual(self._identity(job_file), original)
+
+    def test_noop_command_does_not_rebind(self) -> None:
+        """第一轮 M5：``set-max-resolution`` 设成当前值时「未写入」的承诺仍成立。"""
+
+        job_file = self._agent_job("--burn")
+        _touch(self.media)
+        self.assertIsNotNone(common.local_source_media_check(load_job(job_file)).rebind)
+        before = job_file.read_bytes()
+        code, text = _cli("set-max-resolution", str(job_file), "none")
+        self.assertEqual(code, 0, text)
+        self.assertIn("未写入", text)
+        self.assertEqual(job_file.read_bytes(), before)
+
+    def test_apply_continue_rebinds_once(self) -> None:
+        """``apply --continue``：continue_workflow 内部已重新绑定，外层那次判定为已是最新。"""
+
+        job_file = self._agent_job()
+        original = self._identity(job_file)
+        response = _translation_response(job_file, self.root / "agent-response.json")
+        _touch(self.media)
+        rebinds: list[bool] = []
+        real = common.rebind_local_source_identity
+
+        def record(*args: Any, **kwargs: Any) -> bool:
+            rebinds.append(real(*args, **kwargs))
+            return rebinds[-1]
+
+        with (
+            patch("xvt.cli.rebind_local_source_identity", side_effect=record),
+            patch("xvt.workflow.rebind_local_source_identity", side_effect=record),
+        ):
+            code, text = _cli("apply", str(job_file), str(response), "--continue")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(rebinds, [True, False])
+        self._assert_rebound(job_file, original)
+
+    def test_rebind_helper_does_not_write_when_already_current(self) -> None:
+        """方案 L4：身份元数据已是当前值时不写盘。"""
+
+        job_file = self._run()
+        _touch(self.media)
+        check = common.local_source_media_check(load_job(job_file))
+        self.assertTrue(common.rebind_local_source_identity(load_job(job_file), check))
+        before = job_file.read_bytes()
+        self.assertFalse(common.rebind_local_source_identity(load_job(job_file), check))
+        self.assertEqual(job_file.read_bytes(), before)
+
+
+class ContinueAcknowledgmentTest(_GateFixtures):
+    """方案测试 9：``continue --acknowledge-*`` 在写确认记录之前过入口三道拒绝。"""
+
+    def _review_job(self) -> Path:
+        long_translation = self.root / "long.srt"
+        long_translation.write_text(_LONG_TRANSLATED_SRT, encoding="utf-8")
+        job_file = self._run(
+            "--translation-subtitles", str(long_translation), "--target-language", "zh-CN"
+        )
+        plan = build_recovery_plan(job_file)
+        self.assertIn("--acknowledge-subtitle-review", plan.primary_command or "")
+        return job_file
+
+    def _acknowledge(self, job_file: Path) -> tuple[int, str]:
+        return _cli("continue", str(job_file), "--acknowledge-subtitle-review")
+
+    def _assert_not_acknowledged(self, job_file: Path, before: dict[str, bytes]) -> None:
+        self.assertEqual(_job_snapshot(job_file), before)
+        self.assertNotIn("subtitle_review_acknowledgment", load_job(job_file).config)
+
+    def test_swapped_source_is_refused_before_the_acknowledgment(self) -> None:
+        job_file = self._review_job()
+        self._swap_longer()
+        before = _job_snapshot(job_file)
+        code, text = self._acknowledge(job_file)
+        self.assertEqual(code, 2, text)
+        self.assertIn(_CHANGED, text)
+        self._assert_not_acknowledged(job_file, before)
+
+    def test_t7_is_refused_before_the_acknowledgment(self) -> None:
+        job_file = self._review_job()
+        job = load_job(job_file)
+        revision = job_file.parent / "artifacts" / "source-review-revision.json"
+        source_cues_checksum = next(
+            item.checksum for item in job.artifacts if item.kind == "source_cues"
+        )
+        revision.write_text(
+            json.dumps({"reviewed_source_cues_checksum": source_cues_checksum}),
+            encoding="utf-8",
+        )
+        job.artifacts.append(
+            Artifact("source_review_revision", str(revision), content_checksum(revision))
+        )
+        save_job(job)
+        source_cues = valid_artifact_path(job, "source_cues")
+        assert source_cues is not None
+        source_cues.unlink()
+
+        before = _job_snapshot(job_file)
+        code, text = self._acknowledge(job_file)
+        self.assertEqual(code, 2, text)
+        self.assertIn(f"drop-source-revisions {job_file.resolve()}", text)
+        self._assert_not_acknowledged(job_file, before)
+
+    def test_e16_is_refused_before_the_acknowledgment(self) -> None:
+        job_file = self._review_job()
+        job = load_job(job_file)
+        common.set_stage(
+            job,
+            StageName.RENDER,
+            StageStatus.FAILED,
+            None,
+            error=f"{SOURCE_AUDIO_MISSING_MARKER} 下载到的视频没有音轨。",
+            error_category="source_audio_missing",
+        )
+        before = _job_snapshot(job_file)
+        code, text = self._acknowledge(job_file)
+        self.assertEqual(code, ExitCode.DEPENDENCY_ERROR, text)
+        self.assertIn(SOURCE_AUDIO_MISSING_MARKER, text)
+        self._assert_not_acknowledged(job_file, before)
+
+    def test_completed_job_with_a_swapped_source_still_acknowledges(self) -> None:
+        job_file = self._review_job()
+        code, text = self._acknowledge(job_file)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(build_recovery_plan(job_file).category, "complete")
+        self._swap_longer()
+        code, text = self._acknowledge(job_file)
+        self.assertEqual(code, 0, text)
+
+    def test_atomic_job_keeps_writing_the_acknowledgment_first(self) -> None:
+        """第二轮 N2：没有 workflow 配置的原子 Job 跳过预判、保持现状。"""
+
+        job_file = self._review_job()
+        job = load_job(job_file)
+        workflow = job.config.pop("workflow")
+        job.config["target_language"] = workflow["target_language"]
+        save_job(job)
+        self._swap_longer()
+        code, text = self._acknowledge(job_file)
+        self.assertEqual(code, 2, text)
+        self.assertIn("subtitle_review_acknowledgment", load_job(job_file).config)
+
+    def test_translation_review_acknowledgment_is_prechecked_too(self) -> None:
+        """审查 L1（M21）：预判对 ``--acknowledge-translation-review`` 同样生效。
+
+        确认本体在调用点上替换成「被调用即失败」：预判在它之前拒绝，所以它一次都不被调用。
+        """
+
+        job_file = self._agent_job()
+        self._swap_longer()
+        before = _job_snapshot(job_file)
+        with patch(
+            "xvt.cli.acknowledge_translation_review",
+            side_effect=AssertionError("acknowledgment must not be written"),
+        ):
+            code, text = _cli("continue", str(job_file), "--acknowledge-translation-review")
+        self.assertEqual(code, 2, text)
+        self.assertIn(_CHANGED, text)
+        self.assertEqual(_job_snapshot(job_file), before)
+        self.assertNotIn("translation_review_acknowledgment", load_job(job_file).config)
+
+    def test_precheck_names_the_same_job_path_as_continue_workflow(self) -> None:
+        """审查 L1（M23）：经软链传入 ``job_file`` 时，预判的 T7 文案与 ``continue_workflow``
+        自己拒绝时逐字相同（都点名 resolve 之后的路径）。"""
+
+        job_file = self._review_job()
+        job = load_job(job_file)
+        revision = job_file.parent / "artifacts" / "source-review-revision.json"
+        source_cues_checksum = next(
+            item.checksum for item in job.artifacts if item.kind == "source_cues"
+        )
+        revision.write_text(
+            json.dumps({"reviewed_source_cues_checksum": source_cues_checksum}),
+            encoding="utf-8",
+        )
+        job.artifacts.append(
+            Artifact("source_review_revision", str(revision), content_checksum(revision))
+        )
+        save_job(job)
+        source_cues = valid_artifact_path(job, "source_cues")
+        assert source_cues is not None
+        source_cues.unlink()
+        link = self.root / "job-link"
+        link.symlink_to(job_file.parent, target_is_directory=True)
+        via_link = link / job_file.name
+
+        def failure_line(text: str) -> str:
+            (line,) = [item for item in text.splitlines() if item.startswith("任务失败：")]
+            return line
+
+        before = _job_snapshot(job_file)
+        code, acknowledged = _cli("continue", str(via_link), "--acknowledge-subtitle-review")
+        self.assertEqual(code, 2, acknowledged)
+        code, plain = _cli("continue", str(via_link))
+        self.assertEqual(code, 2, plain)
+        self.assertEqual(failure_line(acknowledged), failure_line(plain))
+        self.assertIn(f"drop-source-revisions {job_file.resolve()}，", failure_line(plain))
+        self._assert_not_acknowledged(job_file, before)
+
+    def test_both_entries_call_continue_entry_check(self) -> None:
+        """``_cmd_continue`` 的预判与 ``continue_workflow`` 都经 ``continue_entry_check``（打桩，
+        不比对象身份）；不带确认参数时 ``_cmd_continue`` 不预判。"""
+
+        job_file = self._review_job()
+        before = _job_snapshot(job_file)
+        with patch("xvt.cli.continue_entry_check", side_effect=UserInputError("cli-entry")):
+            code, text = self._acknowledge(job_file)
+        self.assertEqual(code, 2, text)
+        self.assertIn("cli-entry", text)
+        self._assert_not_acknowledged(job_file, before)
+
+        with patch("xvt.workflow.continue_entry_check", side_effect=UserInputError("wf-entry")):
+            code, text = _cli("continue", str(job_file))
+        self.assertEqual(code, 2, text)
+        self.assertIn("wf-entry", text)
+
+        with patch("xvt.cli.continue_entry_check", side_effect=AssertionError("no precheck")):
+            code, text = _cli("continue", str(job_file))
+        self.assertEqual(code, 0, text)
+
+
+@unittest.skipUnless(ffmpeg_can_render_ass(), FFMPEG_REQUIREMENT)
+class CliGateRelinkedMediaTest(_GateFixtures):
+    """审查 L1（M22）：``relink-source-media`` 之后身份 path 与 ``job.input`` 分叉，
+    ``--media`` 必须与身份 path 比较。"""
+
+    def test_media_is_compared_with_the_relinked_identity_path(self) -> None:
+        job_file = self._run_burned()
+        moved = self.root / "newhome" / "input.mp4"
+        moved.parent.mkdir()
+        self.media.rename(moved)
+        self.assertEqual(relink_source_media(job_file, moved), moved.resolve())
+        job = load_job(job_file)
+        self.assertEqual(job.config[LOCAL_SOURCE_IDENTITY_KEY]["path"], str(moved.resolve()))
+        self.assertEqual(job.input, str(self.media))
+        # 原位置出现一个内容不同的无关文件；新位置（身份 path）上的源被换掉。
+        shutil.copyfile(self.longer, self.media)
+        shutil.copyfile(self.longer, moved)
+
+        for command in ("burn", "preview"):
+            with self.subTest(command=command, media="identity path"):
+                code, text, calls = self._dispatch(command, str(job_file), "--media", str(moved))
+                self.assertEqual((code, calls), (2, 0), text)
+                self.assertIn(str(moved.resolve()), text)
+            with self.subTest(command=command, media="job.input"):
+                code, text, calls = self._dispatch(command, str(job_file), "--media", job.input)
+                self.assertEqual((code, calls), (0, 1), text)
 
 
 if __name__ == "__main__":
