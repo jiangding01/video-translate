@@ -595,7 +595,11 @@ class StatusAndContinueTest(_Fixtures):
         source_srt = valid_artifact_path(load_job(job_file), "source_srt")
         assert source_srt is not None
         source_srt.unlink()
-        self.assertEqual(build_recovery_plan(job_file).category, "complete")
+        # 源没换时转写腿外层包装把它改判 retryable + continue（STATUS_TRANSCRIPTION_LEG_PLAN
+        # 规则 1），不再是「complete + verify」；下面换源之后，源身份外层再改判 manual_fix。
+        unchanged = build_recovery_plan(job_file)
+        self.assertEqual(unchanged.category, "retryable")
+        self.assertEqual(unchanged.primary_command, f"xvt continue {job_file.resolve()}")
         self._swap_longer()
 
         plan = build_recovery_plan(job_file)

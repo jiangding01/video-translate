@@ -8,7 +8,7 @@
 
 ## 日期目录
 
-- [2026-11-29](#2026-11-29)（4 条）
+- [2026-11-29](#2026-11-29)（6 条）
 - [2026-11-28](#2026-11-28)（5 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
@@ -23,6 +23,10 @@
 - [2026-10-04](#2026-10-04)（1 条）
 
 ## 2026-11-29
+
+2026-11-29 **锁文件与 CI 的 uv 对齐：查出 0.2.0 发版漏跑 `uv lock`。** 原计划只把 CI 的 uv 从 0.12.1 升到本机 0.13.5，核实时 `uv lock --check` 报锁文件过期；`uv lock --dry-run` 显示唯一的解析变化是项目自身 `v0.1.1 -> v0.2.0`——发 0.2.0 时升了版本号没重新加锁，而 CI 不带 `--locked` 的 `uv sync` 每次在 runner 上悄悄补齐，CI 测的从来不是提交的那份锁。现在：用户本机 0.13.5 重新 `uv lock`（另有 `revision` 2→5、`upload_time`→`upload-time` 字段改名、`numpy` 与 7 个 `nvidia-*` 的冗余 marker 简化，`cuda-toolkit` 经 `uv export` 确认仅 Linux，故严格等价，无任何包版本 / hash / url 变化）、CI 的 uv 升到 0.13.5、`Sync dependencies` 改为 `uv sync --locked --extra dev`；AGENTS 发版流程补上 `uv lock`。本地开发者的 `uv sync` 刻意不加 `--locked`。方案见 [锁文件与 CI 的 uv 对齐方案](docs/CI_LOCK_UV_ALIGN_PLAN.md)。
+
+2026-11-29 **CI 安装固定版本的 yt-dlp，离线格式选择测试在 CI 上真正运行。** E12 第二期的 `tests/test_format_selection_offline.py`（含 YouTube 多音轨只下到 360p 的回归守卫）此前在 CI 上恒为跳过，守卫只在本地生效。现在 `ci.yml` 在 `Install uv` 之后用 `uv tool install "yt-dlp==2026.11.23"` 安装并把 `uv tool dir --bin` 追加进 `GITHUB_PATH`，紧跟一步 `yt-dlp --version`；pytest 步骤设 `XVT_REQUIRE_YT_DLP=1`，找不到 yt-dlp 时这组测试失败而不是跳过，与 ass 滤镜、行宽测量两道能力断言同口径。yt-dlp 不进 `pyproject.toml` / `uv.lock`（它是运行时调用的外部 CLI）。本地两种分支（强制时失败、不强制时跳过）已验证；CI 侧只能由真实运行证实，验收标准是日志里这组测试为 PASSED 而非 SKIPPED。方案见 [CI 安装 yt-dlp 方案](docs/CI_YT_DLP_PLAN.md)。
 
 2026-11-29 **E12 第二期：`--max-resolution` 同时限制下载，顺带修掉 YouTube 多音轨视频只下到 360p。** 探测、容量预检、直接下载三处的排序参数只由 `_format_sort_args` 生成（`-S lang,res[:N]`，按短边、不超过 N 优先、没有则选最小），预检原来不带 `-S`，现已对齐。选择器由 `_video_format_selector(url)` 给出：YouTube 用 `bv+ba/b`（`lang` 只用于挑音轨），其他站点保留 `bv*+ba/b`；YouTube 判定只走公有 `is_youtube_url`。Cookie 双路径比较改为比较 `_quality_rank`，不设上限时与原来等价。转写 ACQUIRE 传入持久化上限，烧录补下载只用持久化上限（否则低清源会被登记成持久 `source_video`）。**已有 Job 的源不自动重下**：`set-max-resolution N` → 删 `input/` 下源视频 → `continue`（顺序不能换）；上限已持久化而源是原画时，删源视频加烧录成品再 `continue`；两条都已实测。`source.download.json` 字段不变，`reason` 在两侧都超上限时含义变为「更符合画质目标」。**CI 注意**：`tests/test_format_selection_offline.py` 用本机真实 yt-dlp，CI 未装会跳过，本地必跑。新增待决策 E16（纯视频流 `acodec` 缺省且另有分离音频时只下到无声视频）。两轮 `/check` 通过，15 个变异全部被杀。见 [方案](docs/MAX_RESOLUTION_DOWNLOAD_PLAN.md)、[验收发现 E12 / E15 / E16](docs/REVIEW_FINDINGS_2026_11_01.md)。
 

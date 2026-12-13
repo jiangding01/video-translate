@@ -774,7 +774,117 @@ def build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
 
     with readonly_checksum_scope():
         job = job_or_file if isinstance(job_or_file, Job) else load_job(job_or_file)
-        return _with_local_source_check(job, _build_recovery_plan(job))
+        base = _build_recovery_plan(job)
+        base = _with_transcription_leg_check(job, base)
+        return _with_local_source_check(job, base)
+
+
+def _manual_fix_without_commands(base: RecoveryPlan, reason: str) -> RecoveryPlan:
+    """改判 ``manual_fix``：原因换成 ``reason``，按白名单清空命令与路径字段。
+
+    ``current_stage`` 等状态字段保留，与其他 ``manual_fix`` 分支一致。两层外层包装共用。
+    """
+
+    return replace(
+        base,
+        category="manual_fix",
+        reason=reason,
+        primary_command=None,
+        prerequisite_commands=(),
+        alternative_commands=(),
+        input_paths=(),
+        report_paths=(),
+        advance_steps=(),
+    )
+
+
+def _command_enters_transcription_repair(command: str | None) -> bool:
+    """按命令动词判定：照这条命令做，会不会进入 ``continue`` / ``resume`` 的转写腿修复。
+
+    ``continue``（含带 ``--acknowledge-*`` 的）与 ``resume`` 算；``apply … --continue`` 也算，
+    它回填之后进 ``continue_workflow``。其余命令（``rebuild-source``、``drop-source-revisions``、
+    ``relink-*``、不带 ``--continue`` 的 ``apply`` 等）是真出口，不算。
+    """
+
+    if not command:
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if len(tokens) < 2:
+        return False
+    verb = tokens[1]
+    if verb in {"continue", "resume"}:
+        return True
+    return verb == "apply" and "--continue" in tokens[2:]
+
+
+def _with_transcription_leg_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
+    """转写腿要修、而 ``_build_recovery_plan`` 没看到时，在内部判定的外层改写计划。
+
+    ``plan_advance_steps`` 不管转写腿，``continue`` 却在 ``transcription_leg_needs_repair`` 为真
+    时先修它：``source_cues`` 有效就进 ``resume_job``。所以这里只处理 ``source_cues`` 有效、
+    转写腿要修的 Job，其余原样返回；E16 命中时也原样返回（``continue`` 先报 E16）。
+
+    1. base 是 complete：只有 ``source_srt`` 失效（交付物缺失）时才改判。修得了改判
+       ``retryable`` + ``continue``（原子 Job 为 ``resume``）；``transcription_repair_blocker``
+       返回原因时改判 ``manual_fix``、不给命令。``source_srt`` 有效、只是源选择记录不匹配时
+       保持 complete：交付物都在，改判会把已达成目标的批处理条目写成 failed。
+    2. base 推荐的命令会进 ``continue`` / ``resume``（按命令动词判定），而谓词返回原因：
+       改判 ``manual_fix``、不给命令。推荐别的命令时不改判，那些是真出口；但前置与备选命令里
+       同样会进修复的那几条（例如语义校对源文可疑时的 ``apply … --continue``、成品可重新关联
+       时的 ``continue``）必然被拒，按同一份动词判定滤掉，其余字段原样保留。
+
+    放在本地源身份外层包装之内：源被换时外层再改判，与 ``continue`` 入口的拒绝顺序一致。
+    必须在 ``readonly_checksum_scope`` 之内调用，谓词的源核验与其他判定共用记忆化。严格只读。
+    """
+
+    from xvt.pipeline.common import source_audio_missing_failure, transcription_repair_blocker
+
+    # 延迟导入，避开 workflow → recovery → workflow 的循环。
+    from xvt.workflow import transcription_leg_needs_repair
+
+    if valid_artifact_path(job, "source_cues") is None or not transcription_leg_needs_repair(job):
+        return base
+    if source_audio_missing_failure(job) is not None:
+        return base
+    if base.category == "complete":
+        if valid_artifact_path(job, "source_srt") is not None:
+            return base
+        blocker = transcription_repair_blocker(job)
+        if blocker is not None:
+            return _manual_fix_without_commands(base, blocker)
+        command = "continue" if get_workflow_config(job) is not None else "resume"
+        return replace(
+            base,
+            category="retryable",
+            reason=f"源字幕 SRT 缺失或失效，{command} 会用现有 source cues 重新生成。",
+            primary_command=_job_command(command, Path(base.job_file)),
+        )
+    if not _command_enters_transcription_repair(base.primary_command):
+        secondary = (*base.prerequisite_commands, *base.alternative_commands)
+        if not any(_command_enters_transcription_repair(command) for command in secondary):
+            return base
+        if transcription_repair_blocker(job) is None:
+            return base
+        return replace(
+            base,
+            prerequisite_commands=tuple(
+                command
+                for command in base.prerequisite_commands
+                if not _command_enters_transcription_repair(command)
+            ),
+            alternative_commands=tuple(
+                command
+                for command in base.alternative_commands
+                if not _command_enters_transcription_repair(command)
+            ),
+        )
+    blocker = transcription_repair_blocker(job)
+    if blocker is None:
+        return base
+    return _manual_fix_without_commands(base, blocker)
 
 
 def _with_local_source_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
@@ -809,17 +919,7 @@ def _with_local_source_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
                     f"{check.path}。交付物对应原文件；要处理新文件，请用它新建 Job。"
                 ),
             )
-    return replace(
-        base,
-        category="manual_fix",
-        reason=check.reason,
-        primary_command=None,
-        prerequisite_commands=(),
-        alternative_commands=(),
-        input_paths=(),
-        report_paths=(),
-        advance_steps=(),
-    )
+    return _manual_fix_without_commands(base, check.reason)
 
 
 def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:

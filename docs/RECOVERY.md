@@ -51,7 +51,7 @@
 
 - `burned_video`：走 relink / 重烧的 `awaiting_input`。
 - `bilingual_ass`：已经在 `plan_advance_steps` 的译文满足度判定内（登记过就必须有效），失效时条目的恢复分类根本不是 `complete`，直接落到 `continue`，由 `render` 零 API 成本重建。
-- `source_srt`：不在 `plan_advance_steps` 判定内，但在纯转写批次上就是交付物，条目落到 `continue` 由 `resume_job` 真正重建，不得当作「非目标产物」放行。
+- `source_srt`：不在 `plan_advance_steps` 判定内，但在纯转写批次上就是交付物，不得当作「非目标产物」放行。它失效时 `status` 的转写腿外层包装已经改判，分类到不了 `complete`：修得了是 `retryable`，条目落到 `continue` 由 `resume_job` 真正重建；补不回是 `manual_fix`，条目标 failed。所以批处理不再单列特例，原 `_GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN` 已于 2026-12-13 删除；E16 命中时包装原样返回的例外在批处理里不可达（条目只来自本地目录，E16 只由远程下载产生）。只丢源选择记录的已完成条目交付物都在，照旧 completed degraded。见「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」。
 
 **本地源文件被换成内容不同的文件**时：complete 条目照旧复用，原因带注；其余条目随 `status` 改判的 `manual_fix` 标成 failed，`recovery_plan.reason` 带根因。每个条目在持有 job 锁之后、分类之前会重新绑定一次身份元数据。详见「[本地源媒体身份](#本地源媒体身份)」。
 
@@ -180,7 +180,7 @@
 
 三侧消费同一份谓词：
 
-- `continue`：`continue_workflow` 的 `try` 内、E16 闸门之后、取 `source_cues` 之前命中，即以 `UserInputError`（退出码 2）拒绝，发 `WORKFLOW_FAILED`，Job 不改。带 `--acknowledge-subtitle-review` / `--acknowledge-translation-review` 时同样不改：CLI 在写确认记录**之前**先用入口判定的唯一实现 `workflow.continue_entry_check` 预判，命中即拒绝、确认记录不写（此前「确认记录先于 T7 写入」是有意例外，2026-12-13 起取消；事件序列与原子 Job 的例外见「[`continue` 入口的三道拒绝与确认参数预判](#continue-入口的三道拒绝与确认参数预判)」）。
+- `continue`：`continue_workflow` 的 `try` 内、E16 闸门之后、取 `source_cues` 之前命中，即以 `UserInputError`（退出码 2）拒绝，发 `WORKFLOW_FAILED`，Job 不改。带 `--acknowledge-subtitle-review` / `--acknowledge-translation-review` 时同样不改：CLI 在写确认记录**之前**先用入口判定的唯一实现 `workflow.continue_entry_check` 预判，命中即拒绝、确认记录不写（此前「确认记录先于 T7 写入」是有意例外，2026-12-13 起取消；事件序列与原子 Job 的例外见「[`continue` 入口的四道拒绝与确认参数预判](#continue-入口的四道拒绝与确认参数预判)」）。
 - `resume`：`resume_job` 开头命中即拒绝。`rebuild-source` 不设守卫：它在调用 `resume_job` 之前已摘掉 `source_cues` 登记，谓词天然为假。
 - `status`：`_build_recovery_plan` 的 `source_cues is None` 块**块首**（早于 `source_rebuild_requested` 等全部既有分支）命中即归 `manual_fix`；分支内先判 E16，与 `continue` 的判定顺序一致；`primary_command` 是 `xvt drop-source-revisions JOB`。`batch-continue` 零改动（`manual_fix` 不推进、标 failed）。
 
@@ -469,8 +469,9 @@
   - 内部计划是 `complete`，且没有剩余工作（`workflow_has_pending_work` 为假，或 Job 没有 workflow）：**保持 `complete`，只在原因后加注**「注意：本地源媒体在 Job 创建后被换成了内容不同的文件：{path}。交付物对应原文件；要处理新文件，请用它新建 Job。」交付物对应原文件，目标已经达成；改判失败会违背批处理「不把已达成目标的条目改写成 failed」的原则，让 `batch-continue` 永远返回 6。
   - 其余（`awaiting_input`、`retryable`、`manual_fix`，以及「`complete` 但转写腿要修」）：**改判 `manual_fix`、不给命令**。原因换成谓词文案；按白名单清空 `primary_command`、`prerequisite_commands`、`alternative_commands`、`input_paths`、`report_paths`、`advance_steps`；`current_stage`、`completed_stages`、`reusable_artifacts` 等状态字段保留，与 T7、无声源等 `manual_fix` 分支一致。烧录 Job 换源后原本是「烧录派生指纹已失效」的 `retryable`，也改为 `manual_fix`。
   - `status` 保持只读，不重新绑定身份。
-- **`continue`**：在 E16 提前拒绝与 T7 守卫**之前**判定，与「还有没有工作」在同一个只读记忆化作用域里算（烧录 Job 的指纹回退不会再读一遍源文件）。命中且 `workflow_has_pending_work` 为真：任何写盘之前以 `UserInputError`（退出码 2）拒绝，Job 一个字节都不改。命中但没有剩余工作：照旧以 complete 返回，不消费源，与 `status` 的加注同口径。E16 只管远程 Job，本判定只管本地 Job，两者互斥。这三道入口拒绝的唯一实现是 `workflow.continue_entry_check`，带 `--acknowledge-*` 时在写确认记录之前预判（见下文「[`continue` 入口的三道拒绝与确认参数预判](#continue-入口的三道拒绝与确认参数预判)」）。
-- **`resume`**：入口判定排在 T7 之前，命中即拒绝（退出码 2），不看剩余步骤：它显式重做转写腿，必然消费源文件。
+  - 这一层包在转写腿外层包装（`recovery._with_transcription_leg_check`）的外面：`_with_local_source_check(job, _with_transcription_leg_check(job, base))`。源被换时以源身份的结论为准，与 `continue` 入口先判源身份同序。转写腿那一层见「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」。
+- **`continue`**：在 E16 提前拒绝与 T7 守卫**之前**判定，与「还有没有工作」在同一个只读记忆化作用域里算（烧录 Job 的指纹回退不会再读一遍源文件）。命中且 `workflow_has_pending_work` 为真：任何写盘之前以 `UserInputError`（退出码 2）拒绝，Job 一个字节都不改。命中但没有剩余工作：照旧以 complete 返回，不消费源，与 `status` 的加注同口径。E16 只管远程 Job，本判定只管本地 Job，两者互斥。入口拒绝（本判定、E16、T7，以及 2026-12-13 起的第四道「转写腿补不回」）的唯一实现是 `workflow.continue_entry_check`，带 `--acknowledge-*` 时在写确认记录之前预判（见下文「[`continue` 入口的四道拒绝与确认参数预判](#continue-入口的四道拒绝与确认参数预判)」）。
+- **`resume`**：入口判定排在 T7 之前，命中即拒绝（退出码 2），不看剩余步骤：它显式重做转写腿，必然消费源文件。拒绝顺序是 源核验 → T7 → 转写腿补不回 → 重新绑定。
 - **`rebuild-source`**：在「纯字幕 Job 不支持」之后、其余校验与无声源拒绝之前判定，命中即拒绝（退出码 2），不写盘。统一拒绝、不允许在旧 Job 上对新文件重建：旧 Job 里的导入译文、用户意图记录与源字幕配置都属于原文件。
 - **`batch-continue`**：批处理不经 CLI，`continue_workflow` 里的判定是它的保护。条目照 `status` 分类：complete 条目照旧复用（原因带注，与 `degraded` 文案拼在同一个 `reason` 里）；其余换源条目标成 failed，`recovery_plan.reason` 带根因。退出码随之变化：原本等待中的条目改判后按失败计，带 `--fail-on-waiting` 时从 10 变成 6，不带时从 0 变成 6。
 - **原子命令**：由 CLI 入口门在分派之前判定，受限命令命中即拒绝（退出码 2），零写盘、零 provider 调用；它不看剩余工作，已完成的 Job 换源后同样拒绝。见下文「[CLI 命令入口门](#cli-命令入口门)」。
@@ -535,34 +536,100 @@
 
 绑定前重新 `load_job`：命令可能已经改写了 Job，不能用门里那个旧对象覆盖。这时仍持有命令取的 Job 锁。受限命令的拒绝都以异常出口，所以「正常返回」即没有拒绝，不违反「拒绝时 Job 不改」；抛异常时不绑。重新绑定失败一律静默，包括 `save_job` 写失败（最多残留一个 `.job.json.tmp`）：命令已经成功、`cli_completed` 也已发出，改报失败会让一次调用出现两个终态。
 
-### `continue` 入口的三道拒绝与确认参数预判
+### `continue` 入口的四道拒绝与确认参数预判
 
-`continue_workflow` 入口的三道拒绝按序是：本地源身份（还有剩余工作时）、E16、T7。它们收敛为唯一实现 `workflow.continue_entry_check(job, config, job_file) -> LocalSourceCheck`，严格只读，由 `continue_workflow` 与 CLI 的 `_cmd_continue` 共用。
+`continue_workflow` 入口的四道拒绝按序是：本地源身份（还有剩余工作时）、E16、T7、转写腿补不回。第四道是 2026-12-13 加的：转写腿要修（`transcription_leg_needs_repair`）、`source_cues` 有效、`transcription_repair_blocker` 返回原因时拒绝，判定见「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」。四道收敛为唯一实现 `workflow.continue_entry_check(job, config, job_file) -> LocalSourceCheck`，严格只读，由 `continue_workflow` 与 CLI 的 `_cmd_continue` 共用。
 
 - 返回 `LocalSourceCheck` 而不是原因文案：`continue_workflow` 随后的重新绑定要复用这次判定，不再整读一遍源文件。完成态换源（没有剩余工作）放行时，返回值的 `reason` 不为 `None`，调用方只在 `reason is None` 时重新绑定。
 - `job_file` 由调用方传入 resolve 之后的路径，T7 文案里点名的路径与此前逐字相同。
-- `continue_workflow` 仍在原来的 `try` 里调用它，不带确认参数时三道拒绝的顺序、文案、异常类型与事件序列（`workflow_started` → `workflow_failed`）都不变。
+- `continue_workflow` 仍在原来的 `try` 里调用它，不带确认参数时前三道拒绝的顺序、文案、异常类型与事件序列（`workflow_started` → `workflow_failed`）都不变；第四道被拒时事件序列相同。
+- 第四道的谓词与源身份那道在同一个 `readonly_checksum_scope` 里算、共用记忆化，按序在 T7 之后才抛。它在重新绑定与任何写盘之前，被拒时 Job 一个字节都不改，原因与 `status`、`resume` 逐字相同。没有剩余工作时转写腿也不需要修，所以这一道不会误拦完成态 Job。
 
-**确认参数预判**：`xvt continue --acknowledge-subtitle-review` / `--acknowledge-translation-review` 会先写确认记录（改 config、复位 stage），再进入 `continue_workflow`。现在 CLI 在写确认记录**之前**先调用 `continue_entry_check`，拒绝时确认记录不写，Job 一个字节都不改。两种确认分别只把字幕 QA 或 `TRANSLATE` stage 复位为 PENDING，不改变三道判定的输入（源身份、剩余工作、E16 标记、源侧修订），所以预判与随后的判定等价。此前「确认记录先于 T7 写入」是 T7 一节记载的有意例外，现已取消。
+**确认参数预判**：`xvt continue --acknowledge-subtitle-review` / `--acknowledge-translation-review` 会先写确认记录（改 config、复位 stage），再进入 `continue_workflow`。现在 CLI 在写确认记录**之前**先调用 `continue_entry_check`，拒绝时确认记录不写，Job 一个字节都不改。两种确认分别只把字幕 QA 或 `TRANSLATE` stage 复位为 PENDING，不改变四道判定的输入（源身份、剩余工作、E16 标记、源侧修订，以及源 cue、源 SRT、源选择记录与 `media_info` 的登记），所以预判与随后的判定等价。此前「确认记录先于 T7 写入」是 T7 一节记载的有意例外，现已取消。
 
 - **事件序列变化**：带确认参数且被预判拒绝时，只有 `cli_failed`，没有 `workflow_started` / `workflow_failed`。
 - **原子 Job 例外**：没有 `config.workflow` 的 Job 跳过预判、保持现状，即先写确认记录，再由 `continue_workflow` 报「没有 workflow」（退出码 2）。字幕 QA 确认没有独立的原子命令，可能有人依赖这个副作用（推断）。
-- `apply --continue`：`apply` 在受限表，换源时门在分派前就拦下，apply 那一半不写盘。E16 / T7 的情形见下面的残留。
+- `apply --continue`：`apply` 在受限表，换源时门在分派前就拦下，apply 那一半不写盘。E16 / T7 / 转写腿补不回的情形见下面的残留。
+
+### 转写腿修复的导航与 `media_info` 补回
+
+[方案](STATUS_TRANSCRIPTION_LEG_PLAN.md)（2026-12-13 实施）。`plan_advance_steps` 不管转写腿，`continue_workflow` 却在 `transcription_leg_needs_repair` 为真时先修它：`source_cues` 有效就调 `resume_job`。此前 `status` 只看计划，于是导航出错：
+
+- 已完成的 Job 丢了 `source.srt`：`status` 报 complete、推荐 `verify`，`verify` 却退出码 5；
+- 再丢 `media.json`：`continue` 以「job has no valid media_info checkpoint」失败（退出码 2），失败后打印的恢复建议仍是 complete 加 `verify`；
+- Agent 等待态丢了同样两个文件：`status` 推荐 `continue`，照做同样失败。
+
+**唯一只读谓词 `pipeline.common.transcription_repair_blocker(job, source_check=None)`**：判断经 `resume_job` 的 cues 有效分支修转写腿会不会失败，会失败时返回原因，否则 `None`。`source_cues` 失效时恒为 `None`，那条路径照旧由既有逻辑处理。`status`、`continue_entry_check`、`resume_job` 三处共用同一句原因，不得就地重造。按序判定，返回第一个阻碍：
+
+1. `transcription_source_media_check` 的原因。它另核 `job.input`，`status` 的源身份外层看不到这一层。调用方已经算好这次核验时传入 `source_check`，谓词不重算。
+2. `media_info` 失效且补不回：
+   - 纯字幕 Job，或 `media_info` 有效：`None`。
+   - 远程 Job：不就地补回。原因给出两个出口：`rebuild-source --strategy asr` 用已下载的媒体重建（会失效旧译文），或新建 Job。
+   - 没有登记身份的旧 Job：不补回，出口是新建 Job。旧 Job 唯一的 size 证伪以 `media_info` 有效为前提，补回恰恰发生在它失效时；此时没有任何核验手段，补回会把可能已被换掉的文件洗成新基线。`rebuild-source` 同样无法核验。
+   - 有身份，身份 `path` 不是现存文件：报身份 `path`（relink 之后它才是核验过的位置），出口是放回原文件后重新运行 `xvt status`。
+   - 有身份，身份 `path` 是现存文件：`None`，可以补回。
+
+谓词严格只读：只做 `valid_artifact_path`、`is_file` 与第 1 步的源核验，不探测、不写盘。
+
+**`resume_job` 补回 `media_info`**：
+
+- 拒绝顺序是 源核验 → T7 → 补不回（谓词，传入入口那次核验）→ `rebind_local_source_identity`。被拒时 Job 一个字节都不改。
+- cues 有效的分支遇 `media_info` 失效时，由 `_restore_media_info` 对身份 `path` 补回，顺序是：
+  1. `stat`，与身份的元数据四项比对；
+  2. `probe_media`；
+  3. 再 `stat` 比对；
+  4. 写 `media.json`，`add_artifact` 登记。
+
+  补回多发一条既有类型的 `artifact_created(media_info)` 事件。任一次 `stat` 不一致，或文件已不在，就以 `UserInputError`「源文件在补回期间被修改或移走」拒绝，不登记。非 relink 场景补回的 `media.json` 与原来逐字节相同。
+- cues 有效分支补不回时，报错由原来的 `ValueError`（「job has no valid media_info checkpoint; run the job again」）改为谓词文案的 `UserInputError`，退出码同为 2。
+- **cues 失效的分支不补回**：`media_info` 失效时照旧抛那条 `ValueError`，文案逐字不变。
+- 补回的 `MediaInfo.path` 是身份 `path`，relink 到副本之后它与 `job.input` 不同。`_reject_silent_source` 要求 `media_info.path == str(source)`，而转写腿用的是 `job.input`，所以这类 Job 以后若走 cues 失效的分支重新转写、源又无声，无声源的提前拒绝会退化为 ffmpeg 报错。这要求「relink 到副本 + 丢 `media.json` + 之后 cues 也失效 + 源无声」同时成立，不处理。
+
+**`continue`**：入口第四道，见上一节。被放行时 `continue_workflow` 照旧进 `resume_job`，由它补回。
+
+**`status`：外层包装 `recovery._with_transcription_leg_check`**。它在源身份外层包装之内（见「[各入口与判定顺序](#各入口与判定顺序)」），只处理 `source_cues` 有效、`transcription_leg_needs_repair` 为真的 Job，其余原样返回。E16 命中时整个包装原样返回，因为 `continue` 先报 E16。规则：
+
+1. **base 是 `complete`**：只在 `source_srt` 失效时改判。
+   - 谓词为 `None`：改判 `retryable`，原因「源字幕 SRT 缺失或失效，continue 会用现有 source cues 重新生成。」，`primary_command` 是 `continue`，原子 Job 是 `resume`。
+   - 谓词返回原因：改判 `manual_fix`、不给命令。
+   - `source_srt` 有效、只是源选择记录不匹配时保持 `complete`：交付物都在，改判会把已达成目标的批处理条目写成 failed。
+2. **base 的 `primary_command` 会进入修复、且谓词返回原因**：改判 `manual_fix`、不给命令。「会进入修复」按命令动词判定：`shlex.split` 之后第二个 token 是 `continue`（含带 `--acknowledge-*` 的）或 `resume`，或者是带 `--continue` 的 `apply`。
+3. **primary 不会进入修复**（`rebuild-source`、`drop-source-revisions`、`relink-*`、不带 `--continue` 的 `apply` 等真出口）：不改判。但谓词返回原因时，`prerequisite_commands` / `alternative_commands` 里按同一动词判定会进入修复的命令必然被拒，会被滤掉，其余字段原样保留。例如语义校对源文可疑时备选的 `apply … --continue` 与 `continue --acknowledge-translation-review`，以及成品可重新关联时备选的 `continue`。
+
+改判 `manual_fix` 时与源身份外层共用 `_manual_fix_without_commands`，按同一份六字段白名单清空。包装必须在 `readonly_checksum_scope` 之内调用，严格只读。
+
+**批处理**：规则 1 让「complete 但 `source_srt` 失效」不再报 complete，批处理里的 `_GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN` 特例随之删除，见「[已完成条目的产物失效分类](#已完成条目的产物失效分类)」。
+
+**整读次数**：relink 到副本、原文件留在 `job.input` 时，`transcription_source_media_check` 每次都要整读 `job.input`，没有快路径。
+
+- `resume` 读 1 次。
+- `continue` 读 2 次：入口第四道在只读作用域里读 1 次，`resume_job` 入口再读 1 次。方案原写 1 次，但 `resume_job` 要写盘，共享不了只读记忆化。
+- 带 `--acknowledge-*` 时，CLI 预判再多读 1 次（读码推断）。
+- `status` 只在需要谓词时读：base 是 complete 且 `source_srt` 失效，或主命令、前置命令、备选命令里有会进入修复的。
+
+只在这种罕见场景发生，不影响正确性。
 
 ### 已知残留
 
 - **不可读源 fail open**：「同 size 替换、且替换后不可读」会漏判。`continue` 的翻译与字幕 QA 步骤不读源文件，漏判时可能先推进（甚至付费翻译），到转写或烧录读文件时才失败。`resume` / `rebuild-source` 对 `job.input` 的额外比对同一口径。
 - **旧的 `--burn-media` Job 不再被 size 证伪**：上面的 relink 护栏（`burn_media` 不等于 `job.input` 时不证伪）在用户一开始就显式 `--burn-media X` 时同样成立，单靠 config 区分不出「relink 搬走的」与「一开始就是另一个文件」。典型是本地纯音频 Job 配视频烧录：没有身份的这类旧 Job，`job.input` 被换成大小不同的文件后不再被证伪。
 - **批处理可能把源读两遍**：`batch-continue` 遇「同 size 换了内容」时，重新绑定判定一次、`status` 分类再判一次，各整读一遍源文件。
-- **旧 Job 只能按 size 证伪**：没有身份的旧 Job 被同 size 替换时判不出来；带 v2 proof 的旧烧录 Job 本可以拿 proof 里的身份做更强的基线，刻意不做。
+- **旧 Job 只能按 size 证伪**：没有身份的旧 Job 被同 size 替换时判不出来；而且这条证伪以 `media_info` 有效为前提，`media_info` 失效时任何替换都判不出来（所以 `resume` / `continue` 不为旧 Job 补回 `media.json`）。带 v2 proof 的旧烧录 Job 本可以拿 proof 里的身份做更强的基线，刻意不做。
 - **`--burn-media` 指定的烧录媒体被原位替换**：不在身份覆盖范围内，烧录腿照旧只重烧。
 - **外部 `--subtitles` 文件被原位替换**：同类缺口，不处理。
 - **远程 Job**：站点内容变了又被重新下载的情形不在本方案范围内（推断）。
-- **`rebuild-source` 补登身份的边角**：「`media_info` 失效、`normalized_audio` 有效」时会给当前文件补登身份，同时复用旧文件的音频；只在旧 Job 同 size 替换时可达。
+- **`rebuild-source` 补登身份的边角**：「`media_info` 失效、`normalized_audio` 有效」时会给当前文件补登身份，同时复用旧文件的音频。旧 Job 被替换时可达，**不限同 size**：旧 Job 的 size 证伪以 `media_info` 有效为前提，而这条边角的前提恰恰是 `media_info` 失效（2026-12-13 更正，此前写的是「只在旧 Job 同 size 替换时可达」）。
 - **relink 按 proof 建身份的边角**：旧 Job 的源如果在烧录**之前**就被同 size 替换过，按 proof 建的身份绑定的是替换后的内容。
 - **计划为空时 `continue` 的两段工作不在判定里**：`subtitle_qa_failure_guidance` 与 `finalize_acknowledged_subtitle_review`。这类 Job 换源后 `status` 报 `manual_fix`（源已换），`continue` 给出 QA 引导或等待：两边都不推进，只是给的原因不同。
-- **既有不一致（未修）**：源文件没换时，「已完成的 Job 删掉源 SRT」场景 `status` 报 complete，而 `continue` 会去修复转写腿；本地 Job 删掉 `media.json` 和源 SRT 后 `continue` 失败，失败后打印的恢复建议却仍是「complete / verify」。
-- **`apply --continue` 遇 E16 / T7**：门只补了源身份这一道。E16 或 T7 成立时，apply 那一半仍先写盘，再由 `continue_workflow` 拒绝。结果等同分开跑 `apply` 再跑 `continue`，写入的是用户回填的合法结果，不属于「拒绝后改写 Job」。
+- ~~**既有不一致**：「已完成的 Job 删掉源 SRT」时 `status` 报 complete 而 `continue` 会修转写腿；删掉 `media.json` 和源 SRT 后 `continue` 失败、恢复建议却是「complete / verify」~~：2026-12-13 已由「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」处理。
+- **丢了 `media.json` 而 `source.srt` 还在、Job 还剩 `render` 步骤时死循环（已实测）**：`status` 推荐 `continue`，`continue` 以退出码 2 失败（`translation QA requires checksum-valid media metadata`，`pipeline.common.translation_source_media`），失败后的恢复建议又是 `continue`。补回只在转写腿修复路径上，这类 Job 的转写腿不需要修，所以不补回。原子 `translate`、`import-translation`、`retranslate-cues` 同样失败（读码）；`source_suspect` 等待态的主出口 `apply-source-review-fixes` 遇补不回时很可能同类（推断）。建议方向：渲染腿与原子命令读 `media_info` 时按 `transcription_repair_blocker` 的口径补回，或给出同一句出口。
+- **E16 叠加等待态（既有）**：`_recovery_for_workflow` 的等待分支排在 E16 之前，「E16 + Agent 翻译等待」时 `status` 推荐 `continue`，`continue` 以退出码 3 失败。转写腿包装遇 E16 原样返回，测试 `test_e16_base_is_kept` 钉住的是包装不改它，不是这条推荐正确。状态是合成的，现实中较难出现。
+- **只丢源选择记录且 `media.json` 补不回（既有）**：已完成 Job 只丢源选择记录时 `status` 有意保持 complete（交付物都在），此时 `continue` 修转写腿会以退出码 2 被第四道拒绝（改动前同样是退出码 2，报的是 `ValueError`）。
+- **远程 Job 不自愈 `media_info`**：可以用已下载的媒体探测或按 `remote_info` 合成，未实测，只让各处给出同一句出口。
+- **cues 失效时 `status` 偏悲观**：报 `unrecoverable`，`continue` 却能重新导入用户字幕。根因在 `source_cues is None` 块里 `resumable` 的定义。
+- **PR1 之前的存量 Job 丢了 `media.json` 与源 SRT 只能新建**：没有身份，不补回。其中带烧录 v2 proof 的本可以用 proof 的 `source_media_checksum` 核验源文件后补回，2026-12-13 决定本次不做。
+- **源文件存在但不可读**：谓词按「现存文件」判，放行后探测失败，`status` 仍可能推荐必然失败的 `continue`。
+- **`apply --continue` 遇 E16 / T7 / 转写腿补不回**：门只补了源身份这一道。其余三道成立时，apply 那一半仍先写盘，再由 `continue_workflow` 拒绝。结果等同分开跑 `apply` 再跑 `continue`，写入的是用户回填的合法结果，不属于「拒绝后改写 Job」。转写腿补不回时 `status` 已不再推荐这条命令（包括备选位），只在用户自己敲出来时出现。
 - **重新绑定期间按 Ctrl-C**：重新绑定发生在 `cli_completed` 之后，这时中断会落进 `_execute` 的中断分支，再发一条 interrupted 的 `cli_failed`、退出码 130，一次调用出现两个终态。窗口很窄（不哈希，只有 `stat`、两次读 `job.json` 与一次原子写），不处理。
 - **Job 目录被整体搬走时不重新绑定（既有行为的连带）**：`save_job` 写的是 `output_root/jobs/<id>/job.json`，不是用户传入的路径；门比对的是用户路径的字节，看不到变化，于是不绑。保守方向，不会误绑。
 - **畸形 `job.json` 打 traceback（既有）**：`{"schema_version": []}` 让 `load_job` 抛 `TypeError`，逃出门的静默捕获与 `_execute` 的异常处理；新旧代码上同样崩，与门无关。
@@ -661,6 +728,6 @@ legacy proof、媒体 QA、proof 或 fingerprint 无效的 Job 都不具备重�
 
 普通 `status` 不会为 v2 proof 额外计算源媒体内容 checksum；内容 checksum 只在烧录落证、relink 校验，以及**指纹快路径已判不匹配**后的回退判定（见「指纹不匹配时的源媒体内容 checksum 回退」）时计算。后者不削弱这条边界：快路径命中时一次额外的读都没有，而快路径不命中的那条分支本来就要整段重编码。
 
-本地源媒体身份判定（见「[本地源媒体身份](#本地源媒体身份)」）给普通 `status` 加了一次 `stat`；身份的元数据四项全同（快路径）时一次额外的读都没有，`size` 不同时直接判已变化、也不读。只有元数据变了而 size 没变时，`status` 才整读一遍源文件算 SHA-256，与上面的烧录回退共用同一份记忆化，同一次判定内不读两遍。**这条成本是持续的**：`status` 保持只读、不重新绑定身份，所以源文件的元数据一旦变动（`touch`、`chmod`、Finder 或 QuickTime 打开后写 `xattr`、不带 `-p` 的 `cp`、备份还原），之后**每次** `status` 都整读一遍源文件（热缓存下 1 GiB 约 0.36 秒，冷读或网络盘更慢），直到下一次会重新绑定的命令跑过：`continue`、`resume`、`rebuild-source`、`batch-continue`，以及正常返回、未带 `--check` 且自己改写过 `job.json` 的受限原子命令（见「[CLI 命令入口门](#cli-命令入口门)」）。豁免命令、带 `--check` 的命令、没有写盘的 no-op 命令都不重新绑定。
+本地源媒体身份判定（见「[本地源媒体身份](#本地源媒体身份)」）给普通 `status` 加了一次 `stat`；身份的元数据四项全同（快路径）时一次额外的读都没有，`size` 不同时直接判已变化、也不读。只有元数据变了而 size 没变时，`status` 才整读一遍源文件算 SHA-256，与上面的烧录回退共用同一份记忆化，同一次判定内不读两遍。**这条成本是持续的**：`status` 保持只读、不重新绑定身份，所以源文件的元数据一旦变动（`touch`、`chmod`、Finder 或 QuickTime 打开后写 `xattr`、不带 `-p` 的 `cp`、备份还原），之后**每次** `status` 都整读一遍源文件（热缓存下 1 GiB 约 0.36 秒，冷读或网络盘更慢），直到下一次会重新绑定的命令跑过：`continue`、`resume`、`rebuild-source`、`batch-continue`，以及正常返回、未带 `--check` 且自己改写过 `job.json` 的受限原子命令（见「[CLI 命令入口门](#cli-命令入口门)」）。豁免命令、带 `--check` 的命令、没有写盘的 no-op 命令都不重新绑定。转写腿外层包装另有一处整读：relink 到副本、原文件留在 `job.input`，且转写腿要修、需要判定能不能补回时，`status` 会整读一遍 `job.input`（见「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」的整读次数）。
 
 `xvt status JOB` 对缺失的已登记烧录成品只做静态资格判断，不额外计算源媒体内容 checksum；符合资格时归类为 `awaiting_input`，优先给出 `relink-burned-output`，并列出显式 `continue` 重烧作为备选。

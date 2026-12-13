@@ -157,6 +157,7 @@ xvt status JOB_FILE [--json]
 - 语义校对停在 `awaiting_input` 时，`status` 与等待终态都会按 `cue 区间: message` 摘要几行语义问题（单条截到 120 字符、最多 5 条、超出补一行「还有 N 条」），不必自己打开 `translation-semantic-qa.json` 才知道是哪几句、错在哪。完整 message 仍以报告为准，报告路径就列在摘要下面；`--json` 与 `--events-jsonl` 等机器通道不打这几行，机器消费方读报告比读截断摘要准确。
 - 校验强度：`status` 对产物做与 `continue` 完全相同的全量 checksum 校验，不是「轻量版 `verify`」；同一次调用内对同一个文件只哈希一次，因此哈希量与 `verify` 相同。两者的差别在输出粒度（`status` 给恢复计划，`verify` 给逐产物 pass/warn/fail）和退出码（`status` 恒为 0，`verify` 有 fail 时为 5）。
 - 本地源文件被原位换成内容不同的文件后：还有工作要做的 Job 归 `manual_fix`、不推荐命令；已完成的 Job 保持 `complete`，原因带注。见[本地源文件被原位替换](#1-单命令完成翻译与烧录)。
+- 源字幕 `source.srt` 丢失或被改坏（源 cue 仍有效）时，已完成的 Job 不再报 `complete`，改报 `retryable` 并推荐 `continue`（原子 Job 推荐 `resume`），它会用现有源 cue 重新生成。`media.json` 也丢了时，登记了源文件身份、源文件仍在原位的本地 Job 由 `continue` / `resume` 重新探测补回；补不回时（远程 Job、旧版本 xvt 创建、没有登记源文件身份的 Job、源文件不在登记位置）`status` 归 `manual_fix`、不推荐 `continue` / `resume`，原因写明出口：远程 Job 可以 `rebuild-source --strategy asr` 或新建 Job，旧 Job 只能用源文件新建 Job，源文件不在就放回原位后重新运行 `status`。
 
 </details>
 
@@ -219,7 +220,7 @@ xvt batch-continue BATCH_FILE [--events-jsonl] [--fail-on-waiting]
 
 - 位置参数：`batch_file`。
 - 可选参数：`--events-jsonl`。遇到 `awaiting_input` 会停止该项，不会自动重烧可能已移动、替换的烧录成品，也不会把「等待 Agent 回填」的条目记为已完成；等待项包括 Agent 翻译/润色/语义校对回填、人工译文确认、烧录成品重新关联，以及局部重译（`retranslate-cues`）回填。先按 Job 的 `status` 处理。
-- 已完成条目的**中间**产物（`normalized_audio`、`word_transcript`、批次 manifest 等）失效不再改写成失败：条目仍是 `completed`，只在 `item["verification"]` 与 `batch_item_completed` 事件里标注 `degraded` 并列出失效 kind，需要逐项审计时运行 `xvt verify JOB`。交付物失效不适用此放行——缺烧录成品仍停在 relink 引导，缺 `bilingual.ass` 或 `source.srt` 会落到 `continue` 重建（前者由 `render` 零 API 成本重新渲染，后者由 `resume` 重建）。
+- 已完成条目的**中间**产物（`normalized_audio`、`word_transcript`、批次 manifest 等）失效不再改写成失败：条目仍是 `completed`，只在 `item["verification"]` 与 `batch_item_completed` 事件里标注 `degraded` 并列出失效 kind，需要逐项审计时运行 `xvt verify JOB`。交付物失效不适用此放行——缺烧录成品仍停在 relink 引导，缺 `bilingual.ass` 或 `source.srt` 会落到 `continue` 重建（前者由 `render` 零 API 成本重新渲染，后者由 `resume` 重建）；`source.srt` 与 `media.json` 都丢了且补不回 `media.json` 时（见 `xvt status`），条目标为失败，恢复建议写明出口。
 - 普通模式（不加 `--events-jsonl`）会在汇总行之后逐条打印需要处理的条目：状态、`job.json` 路径、恢复建议与可复制的下一步命令（最多展开 10 条，其余提示改用 `--events-jsonl` 看全量）。所有打进终端的人读行都会转义控制字符（`\r`、ESC 等显示为 `\r` / `\x1b`，中文等正常 Unicode 不变），避免扫描到的文件名、远端视频标题或错误消息覆盖已打印的行、清屏并伪造出一条 `next:` 命令；这是全 CLI 的统一行为，不限于批处理条目导航。反过来，**stdout 上的纯产物路径清单不转义**——那是给 `xargs` / 管道消费的契约，转义会改掉真实路径；`--events-jsonl` 的事件流同样保留原文。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0；加上它之后，「无失败条目、有等待条目」返回退出码 10；有失败条目仍返回 6（**6 优先于 10**，失败压过等待）。
 - 本地源文件被原位换成内容不同的文件时：已完成条目照旧复用（原因带注），其余条目标为失败（原本等待中的也一样）。
@@ -322,6 +323,7 @@ xvt resume JOB_FILE [--events-jsonl]
 - 可选参数：`--events-jsonl`。它不完成持久化的翻译或烧录目标；端到端 Job 通常应使用 `continue`。
 - 远程 Job：优先复用 checksum 有效的已下载媒体（`source_video` / `downloaded_media`）；没有可复用媒体时委派远程恢复路径重新获取，因此**可能触发一次媒体下载**，并使用 Job 已持久化的 Cookie 配置。
 - 本地 Job 的源文件被原位换成内容不同的文件时，在任何写盘之前以退出码 2 拒绝。
+- 源 cue 有效而 `media.json` 丢失或被改坏时：登记了源文件身份、源文件仍在登记位置的本地 Job 会重新探测源文件补回 `media.json`（多一条 `artifact_created` 事件；探测期间源文件被修改或移走则拒绝）。补不回时（远程 Job、没有源身份的旧 Job、源文件不在登记位置）在任何写盘之前以退出码 2 拒绝，原因与 `xvt status` 给出的相同。
 
 </details>
 
@@ -773,7 +775,7 @@ uv run --no-sync xvt batch "/path/to/input-directory" \
 uv run --no-sync xvt batch-continue "/path/to/batch.json"
 ```
 
-`batch-continue` 会校验已有 Job，只跳过**目标产物**和 checksum 均有效的已完成项；可重试项调用原有 `continue` 工作流，需要人工修复或 Agent 回填的项保留恢复指令。已完成条目上只有中间 checkpoint（`normalized_audio`、`word_transcript`、批次 manifest 等）失效时，条目保持 `completed` 并带上 `verification: {"status": "degraded", "invalid_artifacts": [...]}` 标注——这类文件对成品毫无价值，清理磁盘删掉它们不应该让一个已经产出成品的条目变成永远走不出去的失败（旧行为是 `failed` + 退出码 6，且引导给的 `xvt verify` 只报告不修复，再跑一次仍是 6）。交付物失效不走这条放行：烧录成品缺失仍停在 `awaiting_input` 的 relink 引导；`bilingual.ass` 已在「译文目标是否满足」的判定内，缺它的条目根本不会被判成已完成，而是落到 `continue` 由 `render` 从现有译文 cue 零 API 成本重新渲染；`source.srt` 缺失会落到 `continue` 由 `resume` 真正重建。普通模式下汇总行之后会逐条打印需要处理的条目及其恢复命令，不必为了看到 relink 一类的出口改用 JSONL。批处理当前串行执行，不监控目录变化，也不提供队列或后台并发。
+`batch-continue` 会校验已有 Job，只跳过**目标产物**和 checksum 均有效的已完成项；可重试项调用原有 `continue` 工作流，需要人工修复或 Agent 回填的项保留恢复指令。已完成条目上只有中间 checkpoint（`normalized_audio`、`word_transcript`、批次 manifest 等）失效时，条目保持 `completed` 并带上 `verification: {"status": "degraded", "invalid_artifacts": [...]}` 标注——这类文件对成品毫无价值，清理磁盘删掉它们不应该让一个已经产出成品的条目变成永远走不出去的失败（旧行为是 `failed` + 退出码 6，且引导给的 `xvt verify` 只报告不修复，再跑一次仍是 6）。交付物失效不走这条放行：烧录成品缺失仍停在 `awaiting_input` 的 relink 引导；`bilingual.ass` 已在「译文目标是否满足」的判定内，缺它的条目根本不会被判成已完成，而是落到 `continue` 由 `render` 从现有译文 cue 零 API 成本重新渲染；`source.srt` 缺失会落到 `continue` 由 `resume` 真正重建（`media.json` 同时丢失且补不回时条目标为失败，恢复建议写明出口，见 `xvt status`）。普通模式下汇总行之后会逐条打印需要处理的条目及其恢复命令，不必为了看到 relink 一类的出口改用 JSONL。批处理当前串行执行，不监控目录变化，也不提供队列或后台并发。
 
 ### 5. 单独翻译字幕
 
