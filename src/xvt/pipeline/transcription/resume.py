@@ -33,6 +33,7 @@ from xvt.pipeline.common import (
     registered_local_source_identity,
     set_stage,
     source_revisions_at_risk,
+    transcription_repair_blocker,
     transcription_source_media_check,
     write_json,
 )
@@ -214,6 +215,40 @@ def _finish_resumed_source(
     return job
 
 
+def _restore_media_info(job: Job, event_sink: EventSink | None) -> Path:
+    """对身份 ``path`` 重新探测，补回失效的 ``media.json``；只在 cues 有效的分支调用。
+
+    前提由 ``transcription_repair_blocker`` 保证（本地 Job、登记了身份、身份 ``path`` 是现存
+    文件），入口的源核验已证明这个文件就是登记时那个，随后的 rebind 已把身份元数据更新为
+    当前值。探测前后各 ``stat`` 一次，都与身份的元数据四项比对：「源核验 → 探测」整个区间
+    被夹住，期间文件被动过就拒绝，不登记一份可能不属于原文件的 ``media.json``。
+    """
+
+    identity = registered_local_source_identity(job)
+    if identity is None:  # 谓词已拒绝这种情形；防御调用方绕过谓词
+        raise ValueError("job has no valid media_info checkpoint; run the job again")
+    source = Path(identity["path"])
+    message = f"源文件在补回期间被修改或移走：{source}；请等文件写完后重新运行。"
+
+    def unchanged() -> bool:
+        try:
+            current = local_source_stat(source)
+        except OSError:
+            return False
+        return all(identity[field] == value for field, value in current.items())
+
+    if not unchanged():
+        raise UserInputError(message)
+    probed = probe_media(source)
+    if not unchanged():
+        raise UserInputError(message)
+    media_path = get_job_directory(job) / "artifacts" / "media.json"
+    media_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(media_path, asdict(probed))
+    add_artifact(job, "media_info", media_path, event_sink)
+    return media_path
+
+
 def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> Job:
     job = load_job(job_file)
     # 本地源媒体被原位换成内容不同的文件：resume 显式重做转写腿，必然消费源文件，命中即
@@ -232,6 +267,12 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
             f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
             f"{shlex.quote(str(get_job_file(job)))}，再重新运行 resume。"
         )
+    # 源 cue 有效、media_info 失效且补不回（远程、没有身份的旧 Job、身份 path 不是现存文件）：
+    # 下面 cues 有效的分支必然失败。在 rebind 之前拒绝，Job 一个字节都不改；原因与 status、
+    # continue 逐字相同。传入入口那次核验，不再整读一遍源文件。cues 失效时谓词为 None。
+    repair_blocker = transcription_repair_blocker(job, source_check)
+    if repair_blocker is not None:
+        raise UserInputError(repair_blocker)
     # 全部拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用上面那次哈希。
     rebind_local_source_identity(job, source_check)
     if job.config.get("input_kind") == "subtitle":
@@ -278,16 +319,21 @@ def resume_job(job_file: str | Path, *, event_sink: EventSink | None = None) -> 
             )
         return resumed
 
-    media_path = valid_artifact_path(job, "media_info")
-    if media_path is None:
-        raise ValueError("job has no valid media_info checkpoint; run the job again")
-    media_info = MediaInfo(**json.loads(media_path.read_text(encoding="utf-8")))
-
     cues_path = valid_artifact_path(job, "source_cues")
+    media_path = valid_artifact_path(job, "media_info")
     if cues_path:
+        if media_path is None:
+            # 上面的谓词已放行：本地 Job、登记了身份、身份 path 上的文件就是登记时那个。
+            media_path = _restore_media_info(job, event_sink)
+        media_info = MediaInfo(**json.loads(media_path.read_text(encoding="utf-8")))
         return _finish_resumed_source(
             job, load_cues(cues_path), media_info, event_sink, regenerated=False
         )
+
+    # cues 失效的分支不补回 media_info：报错与改动前逐字相同。
+    if media_path is None:
+        raise ValueError("job has no valid media_info checkpoint; run the job again")
+    media_info = MediaInfo(**json.loads(media_path.read_text(encoding="utf-8")))
 
     if "source_strategy" in job.config:
         # 远程 Job 的 job.input 是 URL，Path(URL) 会把 "https://host" 折叠成

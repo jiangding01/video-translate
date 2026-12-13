@@ -4360,6 +4360,25 @@ class WorkflowReusesPipelineHelpersTest(unittest.TestCase):
             xvt.pipeline.common.source_revisions_at_risk,
         )
 
+    def test_transcription_repair_blocker_is_the_pipeline_implementation(self) -> None:
+        """转写腿补不回：`continue` 的第四道、`resume` 的拒绝与 `status` 的外层包装读同一份谓词。
+
+        各判一遍时，补回条件只改一边，`status` 会推荐一条被拒的 `continue`，或让 `resume`
+        对一个无从核验的源文件补回 `media.json`，两边都绿（STATUS_TRANSCRIPTION_LEG_PLAN）。
+        """
+
+        common = xvt.pipeline.common
+        self.assertIs(
+            xvt.workflow.transcription_repair_blocker, common.transcription_repair_blocker
+        )
+        self.assertIs(
+            xvt.pipeline.transcription_repair_blocker, common.transcription_repair_blocker
+        )
+        self.assertIs(
+            xvt.pipeline.transcription.resume.transcription_repair_blocker,
+            common.transcription_repair_blocker,
+        )
+
     def test_local_source_identity_predicate_is_the_pipeline_implementation(self) -> None:
         """本地源身份：`continue` 的源变化门、`resume` / `rebuild-source` 的入口拒绝、
         `batch-continue` 的重新绑定与 `status` 的外层包装读同一份谓词与同一个重新绑定函数。

@@ -225,7 +225,7 @@ proof 的 `source_media_checksum` 与 `checksums.file_checksum` 是同一算法�
   - 用 `--burn-media` 的 Job，烧录媒体被原位替换后，场景 (d) 照旧发生（修 M2）；
   - 外部 `--subtitles` 文件被原位替换（修 L5）；
   - 旧 Job 只能按 size 证伪；带 v2 proof 的旧烧录 Job 可以用 proof 里的身份做更强的基线（修 L6），本方案不做，保持实现简单；
-  - `rebuild-source` 在「`media_info` 失效、`normalized_audio` 有效」时会给当前文件补登身份，同时复用旧文件的音频；只在旧 Job 同 size 替换时可达（第二轮 L2）；
+  - `rebuild-source` 在「`media_info` 失效、`normalized_audio` 有效」时会给当前文件补登身份，同时复用旧文件的音频；只在旧 Job 同 size 替换时可达（第二轮 L2）。**更正（2026-12-13）**：旧 Job 的 size 证伪以 `media_info` 有效为前提，而这条路径恰恰发生在 `media_info` 失效时，所以并不限于同 size 替换，见 [STATUS_TRANSCRIPTION_LEG_PLAN.md](STATUS_TRANSCRIPTION_LEG_PLAN.md) 与 RECOVERY「本地源媒体身份」的已知残留；
   - 计划为空时 `continue` 的 QA 引导与确认收尾两段工作不在新判定里，换源后与 `status` 给的原因不同（第三轮 R3-L1）；
   - 旧 Job 的源在烧录之前就被同 size 替换过时，relink 按 proof 建的身份绑定的是替换后的内容（第三轮 R3-L4）；
   - 源没换时 (c′) 场景 `status` 报 complete 而 `continue` 会修转写腿，属既有不一致（第二轮 H1 附带）；
@@ -424,7 +424,7 @@ uv run --no-sync xvt --help
 | M7 | 重新绑定破坏「拒绝时不改 Job」 | 全部拒绝放行之后才重新绑定 |
 | M8 | 漏了应交用户决定的事 | 「需要你决定的事」补到七条 |
 | L1 | `acknowledge-translation-review` 没表态 | 归受限 |
-| L2 | rebuild-source 补登身份时可能复用旧音频 | 只在旧 Job 同 size 替换时可达，登记为残留 |
+| L2 | rebuild-source 补登身份时可能复用旧音频 | 登记为残留（当时写「只在旧 Job 同 size 替换时可达」，2026-12-13 更正为不限同 size，见上文更正注记） |
 | L3 | `load_job` 失败时门会盖掉原本的报错 | 门不出声，交给命令自己报错 |
 | L4 | 加注与 degraded 文案拼接 | 实现时检查是否通顺 |
 

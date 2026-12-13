@@ -140,6 +140,9 @@ class BatchTest(unittest.TestCase):
         artifacts.mkdir()
         payloads = {
             "source_cues": ("source-cues.json", "[]"),
+            # 已完成的真实 Job 必有 checksum 有效的 source_srt（_advance_workflow 终检）；缺了它
+            # 转写腿要修，而这个合成 Job 没有 media_info，status 会（如实）改判 manual_fix。
+            "source_srt": ("source.srt", ""),
             "translated_cues": ("translated-cues.json", "[]"),
             "translated_srt": ("translated.srt", ""),
             "bilingual_srt": ("bilingual.srt", ""),
@@ -268,7 +271,9 @@ class BatchTest(unittest.TestCase):
         """`source_srt` 不在 `plan_advance_steps` 的判定里，但纯转写批次上它就是交付物。
 
         因此它不能走「非目标产物失效只标注」的放行分支：条目必须落到 `continue`，
-        由 `resume_job` 真正重建 source.srt，而不是拿着不存在的成品报完成。
+        由 `resume_job` 真正重建 source.srt，而不是拿着不存在的成品报完成。原先靠批处理
+        的 `_GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN` 特例兜住；现在由 `status` 的转写腿外层包装
+        改判 retryable + continue（STATUS_TRANSCRIPTION_LEG_PLAN 规则 1），特例已删除。
         """
 
         with tempfile.TemporaryDirectory() as directory:
@@ -284,6 +289,9 @@ class BatchTest(unittest.TestCase):
                 if Path(path).name == "source.srt"
             )
             source_srt.unlink()
+            plan = build_recovery_plan(report["items"][0]["job_file"])
+            self.assertEqual(plan.category, "retryable")
+            self.assertIn("xvt continue", plan.primary_command or "")
 
             events: list = []
             resumed = continue_batch(completed.batch_file, event_sink=events.append)
@@ -950,9 +958,14 @@ class BatchCueRetranslationTest(unittest.TestCase):
         bilingual_srt.write_text("", encoding="utf-8")
         translated_qa = artifacts / "qa-translated.json"
         translated_qa.write_text('{"status":"pass","issues":[]}\n', encoding="utf-8")
+        # 已完成的真实 Job 必有 checksum 有效的 source_srt；缺了它转写腿要修，而这个合成 Job
+        # 没有 media_info，status 会（如实）改判 manual_fix。
+        source_srt = artifacts / "source.srt"
+        source_srt.write_text("", encoding="utf-8")
         job.artifacts.extend(
             [
                 Artifact("source_cues", str(source_cues), file_checksum(source_cues)),
+                Artifact("source_srt", str(source_srt), file_checksum(source_srt)),
                 Artifact("translated_cues", str(translated_cues), file_checksum(translated_cues)),
                 Artifact("translated_srt", str(translated_srt), file_checksum(translated_srt)),
                 Artifact("bilingual_srt", str(bilingual_srt), file_checksum(bilingual_srt)),
