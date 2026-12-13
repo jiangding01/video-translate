@@ -12,12 +12,14 @@ from math import ceil
 from pathlib import Path
 
 from xvt.artifacts import ArtifactKind, downstream_of
+from xvt.errors import UserInputError
 from xvt.events import EventSink, EventType, create_event, job_event_fields
 from xvt.job_store import get_job_directory, get_job_file, load_job, save_job
 from xvt.models import Artifact, Cue, StageName, StageStatus
 from xvt.pipeline.common import (
     checksum,
     load_cues,
+    media_info_unavailable_message,
     write_json,
 )
 from xvt.qa import display_width, display_width_review_limit, target_overflow_cue_ids
@@ -54,6 +56,9 @@ def resegment_translation(
     source_path = valid_artifact_path(job, "source_cues")
     translated_path = valid_artifact_path(job, "translated_cues")
     media_path = valid_artifact_path(job, "media_info")
+    if source_path is not None and translated_path is not None and media_path is None:
+        # 与 translation_source_media 同一份文案：可补回时给出 resume → status 的出口。
+        raise UserInputError(media_info_unavailable_message(job))
     if source_path is None or translated_path is None or media_path is None:
         raise ValueError(
             "re-segmentation requires valid source_cues, translated_cues, and media_info"

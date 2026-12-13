@@ -158,6 +158,7 @@ xvt status JOB_FILE [--json]
 - 校验强度：`status` 对产物做与 `continue` 完全相同的全量 checksum 校验，不是「轻量版 `verify`」；同一次调用内对同一个文件只哈希一次，因此哈希量与 `verify` 相同。两者的差别在输出粒度（`status` 给恢复计划，`verify` 给逐产物 pass/warn/fail）和退出码（`status` 恒为 0，`verify` 有 fail 时为 5）。
 - 本地源文件被原位换成内容不同的文件后：还有工作要做的 Job 归 `manual_fix`、不推荐命令；已完成的 Job 保持 `complete`，原因带注。见[本地源文件被原位替换](#1-单命令完成翻译与烧录)。
 - 源字幕 `source.srt` 丢失或被改坏（源 cue 仍有效）时，已完成的 Job 不再报 `complete`，改报 `retryable` 并推荐 `continue`（原子 Job 推荐 `resume`），它会用现有源 cue 重新生成。`media.json` 也丢了时，登记了源文件身份、源文件仍在原位的本地 Job 由 `continue` / `resume` 重新探测补回；补不回时（远程 Job、旧版本 xvt 创建、没有登记源文件身份的 Job、源文件不在登记位置）`status` 归 `manual_fix`、不推荐 `continue` / `resume`，原因写明出口：远程 Job 可以 `rebuild-source --strategy asr` 或新建 Job，旧 Job 只能用源文件新建 Job，源文件不在就放回原位后重新运行 `status`。
+- 源字幕还在、只是 `media.json` 丢失或被改坏时：能补回的（同上：登记了源文件身份、源文件仍在原位的本地 Job），推荐的 `continue` 会顺带补回；推荐的是 `apply` 等其它会读它的命令时，前置命令首位多一条 `xvt resume JOB`；已完成的 Job 推荐 `resume` 而不是 `verify`。补不回时，还要渲染或在等待回填的 Job 归 `manual_fix`、不推荐命令（原本等待中的也一样，回填必然失败），已完成的 Job 保持 `complete` 只加注。带 `--burn-media` 的 Job 译文侧不读 `media.json`，不受影响。
 
 </details>
 
@@ -174,6 +175,7 @@ xvt continue JOB_FILE [--cookies-from-browser BROWSER] [--proxy URL]
 - 远程重试：`--cookies-from-browser`、`--proxy`。
 - 人工确认：`--acknowledge-subtitle-review` 只确认当前 `needs_review` 字幕 QA；`--acknowledge-translation-review` 只确认当前译文语义报告。两者都不能绕过 error 级确定性 QA。
 - 本地源文件被原位换成内容不同的文件、且还有工作要做时，在写盘之前以退出码 2 拒绝；没有剩余工作时照旧报完成。带 `--acknowledge-*` 时，这道检查（连同 E16、源侧修订两道入口拒绝）在写入确认之前进行，被拒时确认不会写入。
+- 源字幕还在、`media.json` 丢失或被改坏时：登记了源文件身份、源文件仍在原位的本地 Job，在推进之前重新探测补回（完成态 Job 也补回，多一条 `artifact_created` 事件）；补不回、而还有翻译、渲染或回填要做时，在写盘之前以退出码 2 拒绝，原因与 `xvt status` 相同（等待回填的 Job 也拒绝，原来是继续等、退出码 0）。
 - 事件：`--events-jsonl`。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0（`awaiting_input` 是 Agent 协议的正常步骤，这是承诺不是疏漏）；需要脚本区分「完成」与「等待回填」时加上它，等待态返回退出码 10；旗标只改退出码，不发 `cli_failed`，Job / batch 状态与事件流完全不变。
 
@@ -224,6 +226,7 @@ xvt batch-continue BATCH_FILE [--events-jsonl] [--fail-on-waiting]
 - 普通模式（不加 `--events-jsonl`）会在汇总行之后逐条打印需要处理的条目：状态、`job.json` 路径、恢复建议与可复制的下一步命令（最多展开 10 条，其余提示改用 `--events-jsonl` 看全量）。所有打进终端的人读行都会转义控制字符（`\r`、ESC 等显示为 `\r` / `\x1b`，中文等正常 Unicode 不变），避免扫描到的文件名、远端视频标题或错误消息覆盖已打印的行、清屏并伪造出一条 `next:` 命令；这是全 CLI 的统一行为，不限于批处理条目导航。反过来，**stdout 上的纯产物路径清单不转义**——那是给 `xargs` / 管道消费的契约，转义会改掉真实路径；`--events-jsonl` 的事件流同样保留原文。
 - 退出码：`--fail-on-waiting`。停在等待态时默认返回 0；加上它之后，「无失败条目、有等待条目」返回退出码 10；有失败条目仍返回 6（**6 优先于 10**，失败压过等待）。
 - 本地源文件被原位换成内容不同的文件时：已完成条目照旧复用（原因带注），其余条目标为失败（原本等待中的也一样）。
+- 只丢了 `media.json` 的已完成条目照旧复用（原因带注）；还要渲染的条目能补回时由 `continue` 补回后完成，补不回时标为失败，原本等待中的也一样，所以 `--fail-on-waiting` 下这种批次返回 6 而不是 10。
 
 </details>
 
@@ -324,6 +327,7 @@ xvt resume JOB_FILE [--events-jsonl]
 - 远程 Job：优先复用 checksum 有效的已下载媒体（`source_video` / `downloaded_media`）；没有可复用媒体时委派远程恢复路径重新获取，因此**可能触发一次媒体下载**，并使用 Job 已持久化的 Cookie 配置。
 - 本地 Job 的源文件被原位换成内容不同的文件时，在任何写盘之前以退出码 2 拒绝。
 - 源 cue 有效而 `media.json` 丢失或被改坏时：登记了源文件身份、源文件仍在登记位置的本地 Job 会重新探测源文件补回 `media.json`（多一条 `artifact_created` 事件；探测期间源文件被修改或移走则拒绝）。补不回时（远程 Job、没有源身份的旧 Job、源文件不在登记位置）在任何写盘之前以退出码 2 拒绝，原因与 `xvt status` 给出的相同。
+- `translate`、`apply`、`import-translation`、`resegment-translation`、`set-max-resolution` 等命令走到需要 `media.json` 的地方而它已失效时，报错会写明出口：能补回就「先运行 `xvt resume JOB` 补回，再运行 `xvt status JOB` 查看下一步」（不要直接重试原命令，部分命令失败前已写过盘），补不回就给出与 `status` 相同的原因。它们自己不补回。
 
 </details>
 

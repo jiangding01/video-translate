@@ -523,7 +523,7 @@ CLI 层最终结果（`cli.py`），写入 stdout。
 
 `run` / `continue` / `apply --continue` / `batch` / `batch-continue` 的 `--fail-on-waiting` **只改变进程退出码**（等待态返回 10）：不产生 `cli_failed`，不改 Job / batch 状态，事件流与不加旗标时逐条相同。消费端不要把退出码 10 与任何失败事件关联；按「没有 `cli_completed`」或 `batch_finished.status` 判断等待态的既有做法继续有效。
 
-`continue --acknowledge-subtitle-review` / `--acknowledge-translation-review` 在写确认记录**之前**，先预判 `continue` 入口的四道拒绝（本地源身份、E16、T7、转写腿补不回）。被预判拒绝时事件流只有一条 `cli_failed`：没有 `subtitle_review_acknowledged` / `translation_review_acknowledged`，也没有 `workflow_started` / `workflow_failed`（2026-12-13 起；此前先写确认记录、发确认事件，再发 `workflow_started` → `workflow_failed`）。不带确认参数时，以及没有 `config.workflow` 的原子 Job 上，事件序列不变。受限原子命令被本地源媒体身份的入口门拒绝时同样只有 `cli_failed`，不发命令内部事件（见 [恢复与回填契约](RECOVERY.md#cli-命令入口门)）。
+`continue --acknowledge-subtitle-review` / `--acknowledge-translation-review` 在写确认记录**之前**，先预判 `continue` 入口的五道拒绝（本地源身份、E16、T7、转写腿补不回、渲染腿 `media_info` 补不回）。被预判拒绝时事件流只有一条 `cli_failed`：没有 `subtitle_review_acknowledged` / `translation_review_acknowledged`，也没有 `workflow_started` / `workflow_failed`（2026-12-13 起；此前先写确认记录、发确认事件，再发 `workflow_started` → `workflow_failed`）。不带确认参数时，以及没有 `config.workflow` 的原子 Job 上，事件序列不变。受限原子命令被本地源媒体身份的入口门拒绝时同样只有 `cli_failed`，不发命令内部事件（见 [恢复与回填契约](RECOVERY.md#cli-命令入口门)）。
 
 ### `cli_completed`
 | 字段 | 类型 | 含义 |

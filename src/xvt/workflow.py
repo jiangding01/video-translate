@@ -49,10 +49,14 @@ from xvt.pipeline import (
     is_subtitle_input,
     local_source_media_check,
     local_source_stat,
+    media_info_needed,
+    media_info_restorable,
+    media_info_restore_blocker,
     pending_translation_import_blocker,
     rebind_local_source_identity,
     registered_local_source_identity,
     resolved_translation_policy,
+    restore_media_info,
     resume_job,
     resume_remote_transcription,
     run_transcription,
@@ -993,7 +997,7 @@ def set_max_resolution(job_file: str | Path, max_resolution: int | None) -> MaxR
         )
     try:
         media = translation_source_media(job, config)
-    except ValueError as error:
+    except (ValueError, UserInputError) as error:
         raise UserInputError(f"cannot determine the burn source media dimensions: {error}") from (
             error
         )
@@ -1339,6 +1343,42 @@ def workflow_has_pending_work(job: Job, config: WorkflowConfig) -> bool:
     """
 
     return bool(plan_advance_steps(job, config)) or transcription_leg_needs_repair(job)
+
+
+def media_info_render_blocker(job: Job, config: WorkflowConfig | None) -> str | None:
+    """渲染腿（译文侧）推进需要 ``media_info`` 而它补不回时返回原因，否则 ``None``。
+
+    **唯一**判定：``continue_entry_check`` 的第五道与 ``status`` 的 media_info 外层包装共用。
+    以下条件全部成立才命中，返回 ``media_info_restore_blocker`` 的文案：
+
+    1. 有 workflow 配置；
+    2. ``source_cues`` 有效且 ``transcription_leg_needs_repair`` 为假：转写腿要修的 Job 交给
+       第四道与 ``resume_job``；远程 Job 下载中断时 cues 无效，重新获取那条路径不受影响；
+    3. ``media_info`` 失效且 ``media_info_needed`` 为真（纯字幕或设了 ``burn_media`` 时不需要）；
+    4. 补不回：``media_info_restore_blocker`` 返回原因；
+    5. 推进计划里有 ``burn`` 以外的步骤（含 ``await_*``：这类等待的回填本身或下一步必读
+       ``media_info``，等不出结果）。只剩 ``burn`` 时不命中，烧录腿直接探测媒体。
+
+    廉价条件在前，计划最后算。放在本模块而不是 ``pipeline.common``：它依赖
+    ``plan_advance_steps`` 与 ``transcription_leg_needs_repair``，pipeline 包不反向依赖
+    workflow（与 ``workflow_has_pending_work`` 同理）。调用方应在 ``readonly_checksum_scope``
+    之内调用。严格只读。
+    """
+
+    if config is None:
+        return None
+    if valid_artifact_path(job, "media_info") is not None:
+        return None
+    if not media_info_needed(job, config):
+        return None
+    if valid_artifact_path(job, "source_cues") is None or transcription_leg_needs_repair(job):
+        return None
+    blocker = media_info_restore_blocker(job)
+    if blocker is None:
+        return None
+    if not any(step != "burn" for step in plan_advance_steps(job, config)):
+        return None
+    return blocker
 
 
 def planned_run_steps(options: WorkflowOptions) -> list[str]:
@@ -1898,7 +1938,8 @@ def run_workflow(
 
 
 def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> LocalSourceCheck:
-    """``continue`` 入口的四道拒绝判定，按序：本地源身份、E16、T7、转写腿补不回。
+    """``continue`` 入口的五道拒绝判定，按序：本地源身份、E16、T7、转写腿补不回、渲染腿
+    需要的 ``media_info`` 补不回。
 
     放行时返回源身份判定结果。唯一实现，``continue_workflow`` 与
     ``xvt continue --acknowledge-*``（写确认记录**之前**）共用。严格只读：不写盘、不改 Job。
@@ -1924,6 +1965,13 @@ def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> Lo
         repair_blocker = (
             transcription_repair_blocker(job)
             if not pending and transcription_leg_needs_repair(job)
+            else None
+        )
+        # 第五道的谓词（含推进计划）同样在这个作用域里算；它要求转写腿不需要修，与第四道
+        # 互斥。按序在第四道之后才抛。
+        render_blocker = (
+            media_info_render_blocker(job, config)
+            if not pending and repair_blocker is None
             else None
         )
     if pending:
@@ -1952,6 +2000,12 @@ def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> Lo
     # --acknowledge-* 的写前预判同样覆盖这一道（确认只改 config 与 stage，不改它的输入）。
     if repair_blocker is not None:
         raise UserInputError(repair_blocker)
+    # 渲染腿需要 media_info 而它补不回（远程、没有身份的旧 Job、身份 path 不是现存文件），
+    # 推进计划里又有 burn 以外的步骤（含 await_*：回填必然在译文 QA 处失败）：推进必然在
+    # translation_source_media 失败。在任何写盘之前拒绝，原因与 status 逐字相同；
+    # --acknowledge-* 的写前预判同样覆盖这一道。
+    if render_blocker is not None:
+        raise UserInputError(render_blocker)
     return source_check
 
 
@@ -1975,10 +2029,11 @@ def continue_workflow(
             )
         )
     try:
-        # 入口四道拒绝（本地源身份、E16、T7、转写腿补不回），之前只有 load_job 与
-        # WORKFLOW_STARTED，没有写盘，Job 一个字节都不改。在 try 里，照常发 WORKFLOW_FAILED。
+        # 入口五道拒绝（本地源身份、E16、T7、转写腿补不回、渲染腿 media_info 补不回），之前
+        # 只有 load_job 与 WORKFLOW_STARTED，没有写盘，Job 一个字节都不改。在 try 里，照常发
+        # WORKFLOW_FAILED。
         source_check = continue_entry_check(job, config, path)
-        # 四道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用入口那次哈希。
+        # 五道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用入口那次哈希。
         # 完成态换源（reason 不为 None、但没有剩余工作）放行到这里，不能重新绑定。
         if source_check.reason is None:
             rebind_local_source_identity(job, source_check)
@@ -2006,6 +2061,15 @@ def continue_workflow(
                     )
                 else:
                     resume_job(path, event_sink=event_sink)
+
+        # 渲染腿补回 media.json：转写腿已处理完（要修的话 resume_job 已经补回过，cues 失效的
+        # 分支照旧报原错）。先重新读入：resume_job 自己 load 并保存过，手里这个对象可能已经
+        # 过期，用它 add_artifact → save_job 会冲掉 resume_job 刚写的记录（例如源 QA 等待）。
+        # 传入入口那次源身份判定：源已被换（完成态放行到这里）时不补回。与 rebind 一样属于
+        # 自愈，不是推进；完成态 Job 也补回。
+        job = load_job(path)
+        if media_info_restorable(job, source_check):
+            restore_media_info(job, event_sink)
 
         return _advance_workflow(
             path,

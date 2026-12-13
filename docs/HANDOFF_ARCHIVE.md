@@ -8,7 +8,7 @@
 
 ## 日期目录
 
-- [2026-11-29](#2026-11-29)（6 条）
+- [2026-11-29](#2026-11-29)（7 条）
 - [2026-11-28](#2026-11-28)（5 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
@@ -23,6 +23,8 @@
 - [2026-10-04](#2026-10-04)（1 条）
 
 ## 2026-11-29
+
+2026-11-29 **E16 PR-a：远程直接下载拿到无声视频时 fail closed，并指出根因。** 成因有两种机制（[调研报告](docs/reviews/e16-silent-video-download-2026-11-29.md)）：格式清单没标注编码，yt-dlp 把纯视频流当成「视频+音频」而不合并音频；合并时丢弃音轨。修复前「平台字幕或源字幕加 `--burn`」会静默跑完、交出无声成品，需要转写的 Job 会失败但只给 ffmpeg stderr。**修法**：无 Cookie / 非 YouTube 的直接下载完成后，ffprobe 无音轨且 yt-dlp 清单确有音频格式（`_has_audio_format` 四条判据，第一条是 yt-dlp 判 `ba` 的谓词，能识别 HLS 音频组）就删文件、抛 `SourceAudioMissingError`（退出码 3，文案以 `[source-audio-missing]` 开头）；远程视频本身无声或预检失败时不拦。唯一只读谓词 `pipeline.common.source_audio_missing_failure`（任意 stage FAILED 且 error 带标记，下载失败可能记在 ACQUIRE 或 RENDER）：`status` 归 `manual_fix` 且不给命令，`continue` 在下载之前以退出码 3 拒绝，`batch-continue` 不推进、条目标为 failed。出口：手动下载带音轨视频，用本地文件新建 `run`（有字幕加 `--subtitles`），升级 yt-dlp 后仍需新建 Job。两轮 `/check` 通过，10 个变异全被杀。**残留**：原子 `burn` 补下载遇到后再跑仍重下一遍；`status` 插入点之前的少数分支可能推荐 `continue`（会被拒绝兜底）。见 [方案](docs/E16_SILENT_DOWNLOAD_PLAN.md)、[发现 E16](docs/REVIEW_FINDINGS_2026_11_01.md)、[恢复契约](docs/RECOVERY.md#下载到无声视频e16source_audio_missing)。
 
 2026-11-29 **锁文件与 CI 的 uv 对齐：查出 0.2.0 发版漏跑 `uv lock`。** 原计划只把 CI 的 uv 从 0.12.1 升到本机 0.13.5，核实时 `uv lock --check` 报锁文件过期；`uv lock --dry-run` 显示唯一的解析变化是项目自身 `v0.1.1 -> v0.2.0`——发 0.2.0 时升了版本号没重新加锁，而 CI 不带 `--locked` 的 `uv sync` 每次在 runner 上悄悄补齐，CI 测的从来不是提交的那份锁。现在：用户本机 0.13.5 重新 `uv lock`（另有 `revision` 2→5、`upload_time`→`upload-time` 字段改名、`numpy` 与 7 个 `nvidia-*` 的冗余 marker 简化，`cuda-toolkit` 经 `uv export` 确认仅 Linux，故严格等价，无任何包版本 / hash / url 变化）、CI 的 uv 升到 0.13.5、`Sync dependencies` 改为 `uv sync --locked --extra dev`；AGENTS 发版流程补上 `uv lock`。本地开发者的 `uv sync` 刻意不加 `--locked`。方案见 [锁文件与 CI 的 uv 对齐方案](docs/CI_LOCK_UV_ALIGN_PLAN.md)。
 
