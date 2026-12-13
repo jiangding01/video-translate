@@ -121,6 +121,34 @@ def _write_source_leg_artifacts(job_file: Path) -> None:
     save_job(job)
 
 
+def _write_media_info(job_file: Path) -> None:
+    """落盘转写腿登记的 ``media.json``（真实 Job 走到翻译这一步必有 checksum 有效的它）。
+
+    合成 Job 没有源身份：缺了它就补不回，``continue`` 的第五道会在推进之前拒绝
+    （MEDIA_INFO_RENDER_LEG_PLAN）。``size_bytes=0`` 让旧 Job 的 size 证伪跳过：``job.input``
+    是 ``/tmp`` 下的固定路径，本机碰巧有同名文件时也不会被误判成「源被换」。
+    """
+
+    job = load_job(job_file)
+    path = _job_artifacts_directory(job) / "media.json"
+    info = MediaInfo(
+        path=job.input,
+        duration_ms=2000,
+        size_bytes=0,
+        format_name="mov,mp4,m4a,3gp,3g2,mj2",
+        width=None,
+        height=None,
+        frame_rate=None,
+        video_codec="h264",
+        audio_codec="aac",
+        has_video=True,
+        has_audio=True,
+    )
+    path.write_text(json.dumps(asdict(info)), encoding="utf-8")
+    _register_artifact(job, "media_info", path)
+    save_job(job)
+
+
 def _complete_translation_artifacts(job_file: Path) -> tuple[Path, ...]:
     """翻译桩的真实副作用：写出译文 cue、两份 SRT 与通过的译文 QA 报告并登记。
 
@@ -832,13 +860,15 @@ class WorkflowTest(unittest.TestCase):
             job.stages[StageName.TRANSLATE].status = StageStatus.AWAITING_INPUT
             save_job(job)
             with patch("xvt.workflow.valid_artifact_path") as valid:
+                # media_info 也按有效处理：真实的等待态 Job 必有它；缺了它而又补不回（合成
+                # Job 没有源身份）时，continue 第五道会拒绝这次等待（MEDIA_INFO_RENDER_LEG_PLAN）。
                 valid.side_effect = lambda _job, kind: (
                     Path("/tmp/source-cues.json")
                     if kind in {"source_cues", "source_srt"}
                     else (
                         Path("/tmp/translation-batches.json")
                         if kind == "translation_batches"
-                        else None
+                        else (Path("/tmp/media.json") if kind == "media_info" else None)
                     )
                 )
                 result = continue_workflow(get_job_file(job))
@@ -864,6 +894,7 @@ class WorkflowTest(unittest.TestCase):
             )
             job_file = save_job(job)
             _write_source_leg_artifacts(job_file)
+            _write_media_info(job_file)
             with patch(
                 "xvt.workflow.run_translation",
                 side_effect=lambda job_file, **_kwargs: TranslationRunResult(
@@ -890,6 +921,7 @@ class WorkflowTest(unittest.TestCase):
             )
             job_file = save_job(job)
             _write_source_leg_artifacts(job_file)
+            _write_media_info(job_file)
             with patch(
                 "xvt.workflow.run_translation",
                 side_effect=lambda job_file, **_kwargs: TranslationRunResult(
@@ -929,6 +961,7 @@ class WorkflowTest(unittest.TestCase):
             )
             job_file = save_job(job)
             _write_source_leg_artifacts(job_file)
+            _write_media_info(job_file)
             self.assertIsNone(
                 require_workflow_config(load_job(job_file)).translation_policy,
                 "前提：快照确实没有策略，否则这条测试没有在测死锁",

@@ -880,7 +880,13 @@ def _qa_and_render_translation(
     translated: list[Cue],
     event_sink: EventSink | None,
 ) -> tuple[Path, ...]:
-    """译文 QA → 渲染；失败时持久化当前 stage。"""
+    """译文 QA → 渲染；失败时持久化当前 stage。
+
+    QA 上下文在 ``try`` **之外**、``set_stage(RUNNING)`` 之前取：取不到（例如 ``media_info``
+    失效）不是 QA 结论，不能被 ``except`` 记成 SUBTITLE_QA FAILED——那会让 ``status`` 改报
+    「字幕 QA 未通过」，事后放回 ``media.json`` 也出不来。直接抛出，不改 stage。
+    """
+    context = translation_qa_context(job)
     current_stage = StageName.SUBTITLE_QA
     try:
         artifacts_directory = get_job_directory(job) / "artifacts"
@@ -891,7 +897,6 @@ def _qa_and_render_translation(
             event_sink,
             extras={"detail": "translated"},
         )
-        context = translation_qa_context(job)
         media_data = {"width": context["video_width"], "height": context["video_height"]}
         report = check_subtitles(
             translated,

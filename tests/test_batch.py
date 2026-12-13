@@ -962,10 +962,16 @@ class BatchCueRetranslationTest(unittest.TestCase):
         # 没有 media_info，status 会（如实）改判 manual_fix。
         source_srt = artifacts / "source.srt"
         source_srt.write_text("", encoding="utf-8")
+        # 同理，已完成的真实 Job 必有 checksum 有效的 media_info；缺了它而又补不回（合成 Job
+        # 没有源身份），局部重译等待的回填必然失败，status 会（如实）改判 manual_fix
+        # （MEDIA_INFO_RENDER_LEG_PLAN）。
+        media_info = artifacts / "media.json"
+        media_info.write_text("{}", encoding="utf-8")
         job.artifacts.extend(
             [
                 Artifact("source_cues", str(source_cues), file_checksum(source_cues)),
                 Artifact("source_srt", str(source_srt), file_checksum(source_srt)),
+                Artifact("media_info", str(media_info), file_checksum(media_info)),
                 Artifact("translated_cues", str(translated_cues), file_checksum(translated_cues)),
                 Artifact("translated_srt", str(translated_srt), file_checksum(translated_srt)),
                 Artifact("bilingual_srt", str(bilingual_srt), file_checksum(bilingual_srt)),
