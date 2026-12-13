@@ -734,8 +734,9 @@ def _legacy_source_size_changed(job: Job, source: Path) -> bool:
 def local_source_media_check(job: Job) -> LocalSourceCheck:
     """本地源媒体是否已被换成内容不同的文件：唯一只读判定，命中时 ``reason`` 是原因文案。
 
-    ``status`` 的外层包装、``continue`` 的源变化门、``batch-continue`` 的重新绑定共用它；
-    ``resume`` / ``rebuild-source`` 经 ``transcription_source_media_check`` 共用它。
+    ``status`` 的外层包装、``continue`` 的源变化门、``batch-continue`` 的重新绑定、CLI 受限
+    原子命令的入口门（``cli._enforce_local_source_identity``）共用它；``resume`` /
+    ``rebuild-source`` 经 ``transcription_source_media_check`` 共用它。
 
     不适用（恒判未变化）：远程 Job、纯字幕 Job、被判定的文件不是现存文件（缺失由既有
     逻辑处理）。被判定的文件：登记了身份时是身份里的 ``path``，旧 Job 是 ``job.input``。
@@ -855,6 +856,10 @@ def rebind_local_source_identity(job: Job, check: LocalSourceCheck | None = None
     except OSError:
         return False
     if current != check.rebind:
+        return False
+    # 已是最新值（例如 `apply --continue`：continue_workflow 内部刚重新绑定过，CLI 在命令
+    # 返回后又来一次）：不写盘。比对用改写前这次 stat，与上面的复核同一份。
+    if all(identity[field] == current[field] for field in _LOCAL_SOURCE_STAT_FIELDS):
         return False
     identity.update(current)
     save_job(job)

@@ -3255,7 +3255,10 @@ class CliTest(unittest.TestCase):
         semantic = TranslationRunResult("openai-compatible", (Path("/tmp/semantic.json"),))
         with (
             patch("xvt.cli.run_translation", return_value=draft) as translate,
-            patch("xvt.cli.load_job", return_value=SimpleNamespace(config={})),
+            patch(
+                "xvt.cli.load_job",
+                return_value=SimpleNamespace(config={}, input="/nonexistent/input.mp4"),
+            ),
             patch("xvt.cli.resolve_translation_quality", return_value="polished"),
             patch("xvt.cli.get_workflow_config", return_value=None),
             patch("xvt.cli.run_atomic_translation_polish", return_value=polished) as polish,

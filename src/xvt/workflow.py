@@ -28,6 +28,7 @@ from xvt.models import Artifact, Job, StageName, StageStatus
 from xvt.pipeline import (
     LOCAL_SOURCE_IDENTITY_KEY,
     REPAIR_POLISH_DRAFT_MANUAL_FIX_MESSAGE,
+    LocalSourceCheck,
     add_artifact,
     agent_semantic_review_waiting,
     agent_translate_and_polish_core_satisfied,
@@ -1895,6 +1896,50 @@ def run_workflow(
         raise
 
 
+def continue_entry_check(job: Job, config: WorkflowConfig, job_file: Path) -> LocalSourceCheck:
+    """``continue`` 入口的三道拒绝判定，按序：本地源身份、E16、T7；放行时返回源身份判定结果。
+
+    唯一实现，``continue_workflow`` 与 ``xvt continue --acknowledge-*``（写确认记录**之前**）
+    共用。严格只读：不写盘、不改 Job。``job_file`` 由调用方传入 resolve 之后的路径，T7 文案
+    里点名的就是它（函数内部改用 ``get_job_file(job)`` 的话，经软链访问时文案会变）。
+
+    返回 ``LocalSourceCheck`` 而不是原因文案：``continue_workflow`` 随后的重新绑定要复用这次
+    判定，否则源文件要整读两遍。完成态换源（没有剩余工作）放行，返回值的 ``reason`` 不为
+    ``None``，调用方只在 ``reason is None`` 时重新绑定。
+    """
+
+    # 本地源媒体在 Job 创建后被换成了内容不同的文件。还有工作要做时，任何写盘之前
+    # 拒绝：这个 Job 的时间轴、转写与翻译都来自原文件，推进只会把它们沿用到新文件上。
+    # 没有剩余工作时照旧放行（不消费源），与 status 的「complete 加注」同口径。
+    # 只管本地 Job，与下面只管远程 Job 的 E16 互斥。
+    # 判定与「还有没有工作」共用一份只读记忆化：烧录 Job 的指纹回退会再哈希源文件，
+    # 同一次判定内不读两遍。调用方的重新绑定复用这次的结果，同样不再整读。
+    with readonly_checksum_scope():
+        source_check = local_source_media_check(job)
+        pending = source_check.reason is not None and workflow_has_pending_work(job, config)
+    if pending:
+        raise UserInputError(str(source_check.reason))
+    # E16：上一次下载拿到了无声视频而站点明明有音频。同一份格式清单交给 yt-dlp 结果
+    # 是确定的，必须在**任何下载之前**拒绝，不让 continue 再白下一遍视频后原地失败。
+    # 放在转写腿判定之前，一处同时挡住转写腿（ACQUIRE）与烧录腿补下载（RENDER）两个
+    # 入口。status 侧同一谓词归 manual_fix。
+    source_audio_missing = source_audio_missing_failure(job)
+    if source_audio_missing is not None:
+        raise SourceAudioMissingError(source_audio_missing)
+    # T7：源 cue 丢失 / 失效，而登记的是源文修订或重分段之后的版本。重新生成只能得到
+    # 修订前的基线，register_source_cues 会静默回退修订并失效完整下游，随后付费重译。
+    # 必须在重新生成**之前**拒绝；放在 E16 之后（E16 是终态，status 侧同序），取
+    # source_cues 之前。远程 Job 缺 media_info / 转写 checkpoint 时 continue_workflow 直接调
+    # resume_remote_transcription、不经 resume_job，所以这道守卫不能只靠 resume_job 那道。
+    source_revisions = source_revisions_at_risk(job)
+    if source_revisions is not None:
+        raise UserInputError(
+            f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
+            f"{shlex.quote(str(job_file))}，再重新运行 continue。"
+        )
+    return source_check
+
+
 def continue_workflow(
     job_file: str | Path,
     *,
@@ -1915,38 +1960,11 @@ def continue_workflow(
             )
         )
     try:
-        # 本地源媒体在 Job 创建后被换成了内容不同的文件。还有工作要做时，任何写盘之前
-        # 拒绝：这个 Job 的时间轴、转写与翻译都来自原文件，推进只会把它们沿用到新文件上。
-        # 没有剩余工作时照旧以 complete 返回（不消费源），与 status 的「complete 加注」同口径。
-        # 只管本地 Job，与下面只管远程 Job 的 E16 互斥。
-        # 判定与「还有没有工作」共用一份只读记忆化：烧录 Job 的指纹回退会再哈希源文件，
-        # 同一次判定内不读两遍。下面的重新绑定复用这次的结果，同样不再整读。
-        with readonly_checksum_scope():
-            source_check = local_source_media_check(job)
-            pending = source_check.reason is not None and workflow_has_pending_work(job, config)
-        if pending:
-            raise UserInputError(str(source_check.reason))
-        # E16：上一次下载拿到了无声视频而站点明明有音频。同一份格式清单交给 yt-dlp 结果
-        # 是确定的，必须在**任何下载之前**拒绝，不让 continue 再白下一遍视频后原地失败。
-        # 放在转写腿判定之前，一处同时挡住转写腿（ACQUIRE）与烧录腿补下载（RENDER）两个
-        # 入口；在 try 里，照常发 WORKFLOW_FAILED。status 侧同一谓词归 manual_fix。
-        source_audio_missing = source_audio_missing_failure(job)
-        if source_audio_missing is not None:
-            raise SourceAudioMissingError(source_audio_missing)
-        # T7：源 cue 丢失 / 失效，而登记的是源文修订或重分段之后的版本。重新生成只能得到
-        # 修订前的基线，register_source_cues 会静默回退修订并失效完整下游，随后付费重译。
-        # 必须在重新生成**之前**拒绝；放在 E16 之后（E16 是终态，status 侧同序），取
-        # source_cues 之前。这里之前只有 load_job 与 WORKFLOW_STARTED，没有写盘，Job 一个字节
-        # 都不改。远程 Job 缺 media_info / 转写 checkpoint 时下面直接调
-        # resume_remote_transcription、不经 resume_job，所以这道守卫不能只靠 resume_job 那道。
-        source_revisions = source_revisions_at_risk(job)
-        if source_revisions is not None:
-            raise UserInputError(
-                f"{source_revisions}确认放弃这些修订时，先运行 xvt drop-source-revisions "
-                f"{shlex.quote(str(path))}，再重新运行 continue。"
-            )
-        # 本地源身份、E16、T7 三道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，
-        # 复用入口那次哈希。拒绝时走不到这里，Job 一个字节都不改。
+        # 入口三道拒绝（本地源身份、E16、T7），之前只有 load_job 与 WORKFLOW_STARTED，
+        # 没有写盘，Job 一个字节都不改。在 try 里，照常发 WORKFLOW_FAILED。
+        source_check = continue_entry_check(job, config, path)
+        # 三道拒绝判定都已放行：内容未变而元数据变了时重新绑定身份，复用入口那次哈希。
+        # 完成态换源（reason 不为 None、但没有剩余工作）放行到这里，不能重新绑定。
         if source_check.reason is None:
             rebind_local_source_identity(job, source_check)
         # source_srt 缺失说明转写腿在 QA/渲染处中断（例如 QA needs_review 后

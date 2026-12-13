@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import shlex
 import signal
@@ -37,6 +38,7 @@ from xvt.pipeline import (
     REVISION_FINGERPRINT_LENGTH,
     SOURCE_REVIEW_STEM_PREFIX,
     TRANSLATION_REVIEW_STEM_PREFIX,
+    LocalSourceCheck,
     SourceRevisionResult,
     TranslationRunResult,
     acknowledge_subtitle_review,
@@ -56,13 +58,16 @@ from xvt.pipeline import (
     drop_source_revisions,
     inspect_input,
     interrupt_running_stage,
+    local_source_media_check,
     pending_translation_import_blocker,
     preflight_source_review_fixes,
     preflight_translation_review_fixes,
     prepare_agent_translation,
     prepare_source_review,
     preview_translated_job,
+    rebind_local_source_identity,
     rebuild_source,
+    registered_local_source_identity,
     resegment_translation,
     resume_job,
     retranslate_cues,
@@ -85,6 +90,7 @@ from xvt.segment import SEGMENTATION_PRESETS
 from xvt.translate import translation_policy_from_dict
 from xvt.workflow import (
     WorkflowOptions,
+    continue_entry_check,
     continue_workflow,
     plan_advance_steps,
     relink_burned_output,
@@ -2295,6 +2301,19 @@ def _cmd_rebuild_source(arguments: argparse.Namespace) -> int:
 
 def _cmd_continue(arguments: argparse.Namespace) -> int:
     event_sink = _event_sink(arguments)
+    if arguments.acknowledge_subtitle_review or arguments.acknowledge_translation_review:
+        # 确认记录（改 config、复位 stage）写在 continue_workflow 之前，而它入口的三道拒绝
+        # （本地源身份、E16、T7）在确认记录之后才判：先用同一份判定预判，拒绝时确认记录不写。
+        # 两种确认分别把字幕 QA（--acknowledge-subtitle-review）与 TRANSLATE 阶段
+        # （--acknowledge-translation-review）从等待 / 失败复位为 PENDING，都不改变三道判定的
+        # 输入（源身份、剩余工作、E16 标记、源侧修订），预判与随后的判定等价。
+        # 没有 workflow 配置的原子 Job 跳过预判、保持现状：先写确认记录，再由
+        # continue_workflow 报「没有 workflow」。
+        job_path = Path(arguments.job_file).expanduser().resolve()
+        job = load_job(job_path)
+        workflow = get_workflow_config(job)
+        if workflow is not None:
+            continue_entry_check(job, workflow, job_path)
     if arguments.acknowledge_subtitle_review:
         report_path = acknowledge_subtitle_review(arguments.job_file, event_sink=event_sink)
         if not arguments.events_jsonl:
@@ -3220,6 +3239,51 @@ _JOB_MUTATING_COMMANDS = frozenset(
 )
 
 
+# 本地源媒体身份（docs/LOCAL_SOURCE_CLI_GATE_PLAN.md）：每条接收 Job 的命令必须在下面三张表
+# 之一表态，三表互不相交、并集等于全集（tests/test_cli_command_tables.py 强制）。
+#
+# 自守：命令自己在正确的位置判定（continue 只在有剩余工作时拒绝；resume / rebuild-source
+# 额外核对 job.input；重新绑定排在 E16 / T7 之后），门不重复判定，也复刻不了这些语义。
+_SOURCE_IDENTITY_SELF_GUARDED_COMMANDS = frozenset({"continue", "resume", "rebuild-source"})
+# 受限：消费源媒体或派生状态，源已变化时由 _enforce_local_source_identity 在分派之前拒绝。
+_SOURCE_IDENTITY_GATED_COMMANDS = frozenset(
+    {
+        "apply",
+        "apply-translation",
+        "import-translation",
+        "prepare-translation",
+        "translate",
+        "polish-translation",
+        "apply-polish-translation",
+        "apply-semantic-review",
+        "retranslate-cues",
+        "apply-cue-retranslation",
+        "apply-translation-review-fixes",
+        "apply-source-review-fixes",
+        "resegment-translation",
+        "set-max-resolution",
+        "acknowledge-translation-review",
+        "burn",
+        "preview",
+    }
+)
+# 豁免：只读（status、verify）；只摘登记（drop-*）；自身按内容 checksum 校验（relink-*）；
+# 只产出不进任何指纹与 QA 的候选或待编辑模板（build-translation-context、
+# prepare-source-review，随后真正写盘的 apply-source-review-fixes 仍受限）。
+_SOURCE_IDENTITY_EXEMPT_COMMANDS = frozenset(
+    {
+        "status",
+        "verify",
+        "drop-imported-translation",
+        "drop-source-revisions",
+        "relink-burned-output",
+        "relink-source-media",
+        "build-translation-context",
+        "prepare-source-review",
+    }
+)
+
+
 def _hold_execution_locks(parsed: argparse.Namespace) -> None:
     if getattr(parsed, "check", False):
         return
@@ -3229,6 +3293,87 @@ def _hold_execution_locks(parsed: argparse.Namespace) -> None:
         hold_batch_lock(parsed.batch_file)
     # `run` 与 `batch` 的锁在资源首次持久化点获取（pipeline.create_job 后 /
     # run_batch 写出 batch.json 前），同样挂在本命令的锁作用域上直至终态。
+
+
+def _explicit_media_is_another_file(parsed: argparse.Namespace, job: Job) -> bool:
+    """``burn`` / ``preview`` 显式传了 ``--media``、且**确定**不是源身份那个文件。
+
+    按真值判断（与 ``burnin`` 的 ``if media:`` 同口径，``--media ""`` 视为没给）。用
+    ``samefile`` 比较，大小写不同的路径、硬链接、符号链接、``~`` 都认作同一个文件；它判的是
+    「同一个文件」，不是「同样的内容」。``samefile`` 出错（例如 ``--media`` 指向的文件不存在）
+    时不豁免、照常判定（fail closed）。没有身份的旧 Job 与 ``job.input`` 比较。
+    """
+
+    media = getattr(parsed, "media", None)
+    if parsed.command not in {"burn", "preview"} or not media:
+        return False
+    identity = registered_local_source_identity(job)
+    target = identity["path"] if identity is not None else job.input
+    try:
+        return not os.path.samefile(Path(media).expanduser(), Path(target).expanduser())
+    except (OSError, ValueError):
+        return False
+
+
+def _enforce_local_source_identity(
+    parsed: argparse.Namespace,
+) -> tuple[LocalSourceCheck, bytes] | None:
+    """受限命令的本地源身份门：源已变化时在分派之前以 ``UserInputError`` 拒绝。
+
+    在 ``_hold_execution_locks`` 之后、``_run_command`` 之前调用；严格只读，只做 ``stat`` 与
+    哈希，不写盘（门里重新绑定会违反「拒绝时 Job 一个字节都不改」：门看不到命令内部还有
+    哪些拒绝）。``job.json`` 读不出来时不出声，交给命令自己报原本的错。
+
+    放行且命令返回后可能需要重新绑定时（未带 ``--check``、第 3 段判定内容相同），返回这次
+    判定与此刻 ``job.json`` 的字节，交给 ``_rebind_after_command``；否则返回 ``None``。
+    """
+
+    if parsed.command not in _SOURCE_IDENTITY_GATED_COMMANDS:
+        return None
+    job_path = Path(parsed.job_file).expanduser()
+    try:
+        job = load_job(job_path)
+    except (XvtError, OSError, ValueError):
+        return None
+    if _explicit_media_is_another_file(parsed, job):
+        return None
+    check = local_source_media_check(job)
+    if check.reason is not None:
+        # 先建 sink：失败输出与 continue 被拒时一致（人读模式有任务文件与恢复建议，
+        # JSONL 的 cli_failed 带 recovery_plan）。
+        _event_sink(parsed)
+        raise UserInputError(check.reason)
+    if getattr(parsed, "check", False) or check.rebind is None:
+        return None
+    try:
+        return check, job_path.read_bytes()
+    except OSError:
+        return None
+
+
+def _rebind_after_command(parsed: argparse.Namespace, gate: tuple[LocalSourceCheck, bytes]) -> None:
+    """受限命令正常返回之后重新绑定本地源身份；只搭命令自己那次 ``job.json`` 写入的车。
+
+    命令正常返回即没有拒绝（受限命令的拒绝都以异常出口），所以这里不违反「拒绝时 Job 一个
+    字节都不改」。命令没写过 ``job.json`` 时不重新绑定：no-op 命令「未写入」的承诺照旧成立。
+    必须重新 ``load_job``：命令可能已经改写了 Job，不能用门里那个旧对象覆盖。
+
+    命令已经成功（JSONL 的 ``cli_completed`` 也已发出），重新绑定只是省掉下一次哈希，失败时
+    静默放弃，不把成功的命令改报失败。``suppress`` 有意连 ``save_job`` 的写失败（磁盘满、没有
+    权限）一起吞掉：原子替换写不成时 Job 本身不坏，最多残留一个 ``.job.json.tmp``，代价只是
+    下一条命令再整读一遍源文件；改报失败反而会让一次调用出现两个终态。
+
+    已知边界：重新绑定期间按 Ctrl-C，``KeyboardInterrupt`` 会落进 ``_execute`` 的中断分支，
+    在 ``cli_completed`` 之后再发一条 interrupted 的 ``cli_failed``、退出码 130，成功的命令被
+    报成中断。窗口很窄（不哈希，只有 ``stat``、两次读 ``job.json`` 与一次原子写），不处理。
+    """
+
+    check, before = gate
+    job_path = Path(parsed.job_file).expanduser()
+    with suppress(XvtError, OSError, ValueError):
+        if job_path.read_bytes() == before:
+            return
+        rebind_local_source_identity(load_job(job_path), check)
 
 
 # `--continue` 只有统一入口 xvt apply 支持；直接挂到 apply-* 上时 argparse 原生只会说
@@ -3282,7 +3427,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _execute(parsed: argparse.Namespace) -> int:
     try:
         _hold_execution_locks(parsed)
-        return _run_command(parsed)
+        source_gate = _enforce_local_source_identity(parsed)
+        return_code = _run_command(parsed)
+        if source_gate is not None:
+            _rebind_after_command(parsed, source_gate)
+        return return_code
     except (KeyboardInterrupt, CommandCancelled):
         sink = _event_sink(parsed)
         tracked_sink = sink if isinstance(sink, _TrackedEventSink) else None
