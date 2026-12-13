@@ -1,8 +1,10 @@
 """CLI 命令表之间的硬关系守卫。
 
-`cli.py` 里有四份互相牵连的命令表：`build_parser()` 的子命令、`_COMMAND_DISPATCH`、
-`_JOB_MUTATING_COMMANDS`，以及 `_TASK_ROUTES` / `_STEP_ROUTES` 的路由目标。它们之间
-的关系是硬不变量（漏一条就是运行期 AttributeError 或静默空实现），但此前只有零散断言。
+`cli.py` 里有七份互相牵连的命令表：`build_parser()` 的子命令、`_COMMAND_DISPATCH`、
+`_JOB_MUTATING_COMMANDS`、`_TASK_ROUTES` / `_STEP_ROUTES` 的路由目标，以及本地源媒体身份的
+三张表态表 `_SOURCE_IDENTITY_SELF_GUARDED_COMMANDS` / `_SOURCE_IDENTITY_GATED_COMMANDS` /
+`_SOURCE_IDENTITY_EXEMPT_COMMANDS`。它们之间的关系是硬不变量（漏一条就是运行期
+AttributeError、静默空实现，或换源后照常改写 Job），但此前只有零散断言。
 
 本文件里的命令**全集永远从 `build_parser()` 内省得到**，不抄第五份手工名单；手工内容
 只有下面两份「豁免/例外」表态清单。
@@ -19,6 +21,9 @@ from xvt.cli import (
     _JOB_FALLBACK_SENTENCE,
     _JOB_MUTATING_COMMANDS,
     _MANUAL_TASK_GUIDANCE,
+    _SOURCE_IDENTITY_EXEMPT_COMMANDS,
+    _SOURCE_IDENTITY_GATED_COMMANDS,
+    _SOURCE_IDENTITY_SELF_GUARDED_COMMANDS,
     _STEP_ROUTES,
     _TASK_ROUTES,
     build_parser,
@@ -165,6 +170,41 @@ class CliCommandTableTests(unittest.TestCase):
         # batch 锁与 Job 锁互斥：_hold_execution_locks 的 elif 分支只对 batch-continue 生效。
         self.assertEqual(_commands_with_dest("batch_file"), set(BATCH_LOCK_COMMANDS))
         self.assertEqual(_JOB_MUTATING_COMMANDS & BATCH_LOCK_COMMANDS, set())
+
+    def test_every_job_command_declares_its_source_identity_stance(self) -> None:
+        # 本地源媒体身份（docs/LOCAL_SOURCE_CLI_GATE_PLAN.md）：每条接收 Job 的命令必须在
+        # 三张表之一表态。全集从 build_parser() 内省；新增命令漏表态时并集对不上而变红。
+        tables = {
+            "self_guarded": _SOURCE_IDENTITY_SELF_GUARDED_COMMANDS,
+            "gated": _SOURCE_IDENTITY_GATED_COMMANDS,
+            "exempt": _SOURCE_IDENTITY_EXEMPT_COMMANDS,
+        }
+        names = list(tables)
+        for index, left in enumerate(names):
+            for right in names[index + 1 :]:
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(tables[left] & tables[right], set())
+        self.assertEqual(
+            _SOURCE_IDENTITY_SELF_GUARDED_COMMANDS
+            | _SOURCE_IDENTITY_GATED_COMMANDS
+            | _SOURCE_IDENTITY_EXEMPT_COMMANDS,
+            _commands_with_dest("job_file"),
+            "新增带 job_file 的子命令时，必须在 cli 的三张本地源身份表之一表态",
+        )
+        # 条目数写成硬数字：在表之间挪动命令（例如把受限命令挪进豁免表）时这里会红，
+        # 那恰恰是需要人确认归类的时刻。
+        self.assertEqual(
+            {name: len(table) for name, table in tables.items()},
+            {"self_guarded": 3, "gated": 17, "exempt": 8},
+        )
+        self.assertEqual(
+            _SOURCE_IDENTITY_SELF_GUARDED_COMMANDS, {"continue", "resume", "rebuild-source"}
+        )
+
+    def test_gated_commands_hold_the_job_lock(self) -> None:
+        # 门之后的重新绑定会写 job.json，必须在命令取的 Job 锁之内（--check 不取锁，
+        # 但带 --check 时不重新绑定）。
+        self.assertLessEqual(_SOURCE_IDENTITY_GATED_COMMANDS, _JOB_MUTATING_COMMANDS)
 
     def test_route_targets_are_dispatchable_commands(self) -> None:
         # 硬关系 4：路由表的目标必须是真实存在的子命令，否则 _cmd_apply 路由到空实现。

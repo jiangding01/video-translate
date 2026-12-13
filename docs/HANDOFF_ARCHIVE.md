@@ -8,7 +8,7 @@
 
 ## 日期目录
 
-- [2026-11-29](#2026-11-29)（3 条）
+- [2026-11-29](#2026-11-29)（4 条）
 - [2026-11-28](#2026-11-28)（5 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
@@ -23,6 +23,8 @@
 - [2026-10-04](#2026-10-04)（1 条）
 
 ## 2026-11-29
+
+2026-11-29 **E12 第二期：`--max-resolution` 同时限制下载，顺带修掉 YouTube 多音轨视频只下到 360p。** 探测、容量预检、直接下载三处的排序参数只由 `_format_sort_args` 生成（`-S lang,res[:N]`，按短边、不超过 N 优先、没有则选最小），预检原来不带 `-S`，现已对齐。选择器由 `_video_format_selector(url)` 给出：YouTube 用 `bv+ba/b`（`lang` 只用于挑音轨），其他站点保留 `bv*+ba/b`；YouTube 判定只走公有 `is_youtube_url`。Cookie 双路径比较改为比较 `_quality_rank`，不设上限时与原来等价。转写 ACQUIRE 传入持久化上限，烧录补下载只用持久化上限（否则低清源会被登记成持久 `source_video`）。**已有 Job 的源不自动重下**：`set-max-resolution N` → 删 `input/` 下源视频 → `continue`（顺序不能换）；上限已持久化而源是原画时，删源视频加烧录成品再 `continue`；两条都已实测。`source.download.json` 字段不变，`reason` 在两侧都超上限时含义变为「更符合画质目标」。**CI 注意**：`tests/test_format_selection_offline.py` 用本机真实 yt-dlp，CI 未装会跳过，本地必跑。新增待决策 E16（纯视频流 `acodec` 缺省且另有分离音频时只下到无声视频）。两轮 `/check` 通过，15 个变异全部被杀。见 [方案](docs/MAX_RESOLUTION_DOWNLOAD_PLAN.md)、[验收发现 E12 / E15 / E16](docs/REVIEW_FINDINGS_2026_11_01.md)。
 
 2026-11-29 **E12 PR-b：成品画幅上限可持久化，新命令 `xvt set-max-resolution JOB N|none`。** `run` / `batch` 新增 `--max-resolution N`（必须带 `--burn`），写入 `WorkflowConfig.max_resolution`，None 时 `job.json` 与 batch 文件都省略该键。烧录指纹只在上限非 None 时带 `max_resolution` 键，旧 Job 指纹逐字节不变（审查者用 main 与分支代码分别实算）；设置或改变上限会触发重烧。渲染腿、烧录腿与 H1 复用判定一律按成品有效画幅；`translation_source_media` 是源画幅的唯一取法，已 re-export 并由 `WorkflowReusesPipelineHelpersTest` 按对象身份钉住，PR-a 的互斥检查已删除。原子 `burn` / `preview` 省略时沿用持久化值，没有「单次清除」，只能 `set-max-resolution JOB none`。`set-max-resolution` 只写一个字段、只适用 `burn=True` 的 workflow Job，成品画幅不变不写入并如实提示，取不到源画幅退出码 2；写入后 `continue` 重测重烧，遇 review 停下（`status` 报 `manual_fix`），用 `continue --acknowledge-subtitle-review` 确认。**回滚注意**：设过上限的 batch 文件旧代码加载会 `TypeError`，需手工删 `workflow.max_resolution` 键。已知：码率按高度选、竖屏偏高（既有行为）；下载侧上限是第二期。`/check` 两轮通过；14 个变异杀 12、2 个等价；e2e 的 `qa-translated.json` 与成品都是 1280×720。见 [方案](docs/MAX_RESOLUTION_PLAN.md)、[恢复契约](docs/RECOVERY.md#成品画幅上限max-resolution与-set-max-resolution)。
 
