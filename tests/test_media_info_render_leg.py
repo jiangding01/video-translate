@@ -880,6 +880,8 @@ class StatusWrapperTest(_Fixtures):
         """审查 L1：远程 Job、RENDER 带 E16 标记、cues 有效、media_info 失效。
 
         新包装在 E16 命中时原样返回，``continue`` 先报 E16（退出码 3），不改报 media.json。
+        等待态的 base 推荐 ``continue``，由最外层的 E16 包装整体改判为 E16 的 manual_fix
+        （``docs/E16_STATUS_LEFTOVERS_PLAN.md`` 第 1 节）；本包装让路的意图不变。
         """
 
         job_file = self._remote("--target-language", "zh-CN", "--provider", "agent")
@@ -897,10 +899,23 @@ class StatusWrapperTest(_Fixtures):
                     # 批次 manifest 失效，计划落到 translate：base 本身就是 E16 的 manual_fix。
                     self._drop(job_file, "translation_batches")
                 base = self._base(job_file)
+                with xvt.recovery.readonly_checksum_scope():
+                    job = load_job(job_file)
+                    self.assertEqual(xvt.recovery._with_media_info_check(job, base), base)
+                plan = build_recovery_plan(job_file)
                 if case == "e16 manual_fix":
                     self.assertEqual(base.category, "manual_fix")
                     self.assertIn("没有音轨", base.reason)
-                self.assertEqual(build_recovery_plan(job_file), base)
+                    self.assertEqual(plan, base)
+                else:
+                    self.assertEqual(base.primary_command, self._job_command("continue", job_file))
+                    self.assertEqual(plan.category, "manual_fix")
+                    self.assertIn("没有音轨", plan.reason)
+                    self.assertNotIn(_REMOTE, plan.reason)
+                    self.assertIsNone(plan.primary_command)
+                    self.assertEqual(plan.prerequisite_commands, ())
+                    self.assertEqual(plan.alternative_commands, ())
+                    self.assertEqual(plan.advance_steps, base.advance_steps)
                 before = _job_snapshot(job_file)
                 code, text = _cli("continue", str(job_file))
                 self.assertEqual(code, 3, text)

@@ -491,7 +491,34 @@ def source_no_audio_failure(job: Job) -> str | None:
     4. 其内容严格 ``has_audio is False`` 且 ``format_name != "remote"``（合成的远程元数据
        没真下载过，不知道有没有音轨）。缺键、类型不对或 JSON 解析失败一律不命中。
 
-    任何一次跑通 normalize 都会把 ``NORMALIZE_AUDIO`` 置为 SUCCEEDED，谓词随之解除。
+    第 3、4 两条即 ``registered_media_has_no_audio``。任何一次跑通 normalize 都会把
+    ``NORMALIZE_AUDIO`` 置为 SUCCEEDED，谓词随之解除。
+
+    严格只读：不写盘、不登记 artifact、不改 stage。
+    """
+
+    if job.stages[StageName.NORMALIZE_AUDIO].status is not StageStatus.FAILED:
+        return None
+    if any(
+        job.stages[stage].status is StageStatus.FAILED for stage in _NORMALIZE_AUDIO_UPSTREAM_STAGES
+    ):
+        return None
+    return registered_media_has_no_audio(job)
+
+
+def registered_media_has_no_audio(job: Job) -> str | None:
+    """登记的 ``media_info`` 已探测确认源媒体没有音轨时返回其 ``path``，否则 ``None``。
+
+    「已登记的媒体元数据说没有音轨」的**唯一**只读判定，``source_no_audio_failure`` 与
+    ``status`` 的 ``rebuild-source`` 推荐守卫共用。三条同时成立才命中：
+
+    1. ``media_info`` checksum 有效；
+    2. 其内容严格 ``has_audio is False``；
+    3. ``format_name != "remote"``：合成的远程元数据固定写 ``has_audio=False``，没真下载
+       过，不能当作「已探测确认无声」。
+
+    缺键、类型不对、JSON 解析失败或 ``path`` 不是字符串一律返回 ``None``。只看登记的
+    元数据，不现场探测，也不核对它与将被复用的媒体是否同一份文件。
 
     严格只读：不写盘、不登记 artifact、不改 stage。
     """
@@ -500,12 +527,6 @@ def source_no_audio_failure(job: Job) -> str | None:
     # source_revisions_at_risk 同一处理）。
     from xvt.recovery import valid_artifact_path
 
-    if job.stages[StageName.NORMALIZE_AUDIO].status is not StageStatus.FAILED:
-        return None
-    if any(
-        job.stages[stage].status is StageStatus.FAILED for stage in _NORMALIZE_AUDIO_UPSTREAM_STAGES
-    ):
-        return None
     path = valid_artifact_path(job, "media_info")
     if path is None:
         return None

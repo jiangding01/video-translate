@@ -349,4 +349,4 @@ uv run --no-sync xvt --help
 - `revision._source_qa_context` 在 `media_info` 失效时静默降级，不查时长越界。
 - `resegment-translation` 直读 `media_info` 的原始宽高，不认 `burn_media` 与 `max_resolution`（既有）。
 - 带 `--burn-media` 的完成态 Job 丢了 `media.json` 时，`status` 仍推荐 `verify`，`verify` 退出码 5（既有）。
-- P2（E16 叠加等待态）与远程 Job 不自愈 `media_info`，沿用既有残留。
+- P2（E16 叠加等待态）与远程 Job 不自愈 `media_info`，沿用既有残留。P2 已于 2026-12-14 由 [E16 遗留小修方案](E16_STATUS_LEFTOVERS_PLAN.md) 处理。

@@ -367,13 +367,47 @@
 
 失败会记在**两个入口**之一的 stage 上：转写阶段下载记 `ACQUIRE`，烧录补下载记 `RENDER`。判定是 `pipeline.common.source_audio_missing_failure`（唯一的只读谓词）：任意 stage 为 FAILED 且 `error` 带标记即命中。命中时：
 
-- `status` 归 `manual_fix`，不给任何命令；
+- `status` 归 `manual_fix`，不给任何命令；排在 E16 判定之前的分支（Agent 等待、qa_blocked、relink 等）给出的必败命令，由最外层包装改判或滤掉（见下文「[E16 标记还在时 `status` 的最外层包装](#e16-标记还在时-status-的最外层包装)」）；
 - `continue` 在**任何下载之前**就以退出码 3 拒绝；
 - `batch-continue` 不推进该条目，标为 failed（与其他 `manual_fix` 同口径）。
 
 **不能「重试」**：同一份格式清单、同一版 yt-dlp，结果是确定的，推荐 `retryable` + `continue` 只会让它再白下一遍视频后原地失败。远程 Job 也不能改指本地媒体（`relink-source-media` 不支持远程 Job），出口只有：手动下载带音轨的视频，用本地文件新建 `run`（已有字幕加 `--subtitles`）。升级 yt-dlp 之后仍需新建 Job。
 
-**已知残留**：① 原子 `xvt burn` 在远程 Job 上补下载遇到 E16 后，再跑一次仍会重下一遍、下完才报同样的错；② `status` 里排在插入点之前的少数分支（await、`repair_polish_draft` 可重建、qa_blocked 系列），在标记残留且 Job 处于别的状态时仍可能推荐 `continue`，`continue` 会立即拒绝兜底（只能靠手工破坏才走得到）；③ 预检失败时不拦；④ 探测到 E16 形状时只对这一次下载追加 `--audio-multistreams` 的修法 (c) 待决策；⑤ 转写入口的可读报错已由 PR-b 完成（见下节）。
+### E16 标记还在时 `status` 的最外层包装
+
+[方案](E16_STATUS_LEFTOVERS_PLAN.md)（2026-12-14）。`_build_recovery_plan` 有两处 E16 判定（`source_cues is None` 块里的一支，与 `_recovery_for_workflow` 里的一支），排在它们之前的分支——Agent 等待、qa_blocked 三支、`resumable` 的 `retryable`、relink、`repair_polish_draft` 等——在标记还在时照旧推荐 `continue` 一类命令。而 `continue_entry_check` 判 E16 时**不看剩余工作**，只要标记还在就以退出码 3 拒绝。这不是只能手工破坏才走得到的状态：远程烧录 Job 补下载撞 E16（记在 `RENDER`）之后再跑 `xvt translate --provider agent`，`RENDER` 上的标记保留，Job 停在 Agent 等待；修复前 `status` 推荐 `continue`，`continue` 退出码 3，失败后打印的恢复建议又是 `continue`。
+
+现在 `build_recovery_plan` 在最外层再套一层 `recovery._with_source_audio_missing_check`，组合顺序为 base → 转写腿 → `media_info` → 本地源身份 → **E16**。本地源身份只管本地 Job，E16 只出自远程下载，两者互斥，叠放顺序不影响结果；放在最外层，是为了覆盖所有内层给出的命令（两层内层包装在 E16 命中时本来就原样返回）。
+
+**哪些命令会撞上**：按命令动词判定（`recovery._command_hits_source_audio_missing`，与转写腿、`media_info` 两层共用 `_command_tokens`）：
+
+- `continue`，含带 `--acknowledge-*` 的；
+- 带 `--continue` 的 `apply`：回填之后进 `continue_workflow`；
+- `rebuild-source`，**只在有烧录目标的远程 Job、且没有 checksum 有效的 `source_video` / `downloaded_media` 时**算：这时它必然重新下载视频、再撞 E16。有可复用媒体时它不下载，并且会清掉标记（例如用户把有音轨的下载文件放回登记路径），是可行出口，不挡；没有烧录目标时它只下载音频，E16 闸门不在那条路上。
+- `resume` **不算**：源 cue 有效时它成功并清掉标记，只是有条件地失败。所以刻意不复用把 `resume` 也算进去的 `_command_enters_transcription_repair`。
+
+**规则**：
+
+1. `source_audio_missing_failure` 不命中：原样返回。
+2. primary 会撞上：整体改判为 E16 的那一份 `manual_fix`（与 `_source_audio_missing_manual_fix` 逐字相同，与 `continue` 退出码 3 的诊断一致），不给命令；`advance_steps`、`current_stage` 等状态字段保留，与 `_recovery_for_workflow` 里的 E16 分支同形。**Agent 等待态同样整体改判**，不再列出 `apply RESPONSE` / `apply-translation`：回填会清掉标记，之后 `continue` 再下载一遍、再撞 E16，是一条绕路（2026-12-14 用户决定）。
+3. primary 不会撞上，而前置或备选里有会撞上的（例如 relink 分支：primary 是 `relink-burned-output`，备选是 `continue`）：保留 base，只滤掉那几条，并在原因后加注「注意：此前下载到的视频没有音轨（该站点提供了音频格式，yt-dlp 合并时丢弃了音轨），continue 与需要重新下载视频的命令都会以 E16 诊断（退出码 3）失败，已从推荐中移除。」
+4. 三处都没有会撞上的命令：原样返回。
+
+**改判与只滤之间的不对称是有意的**：第 3 条保留下来的命令本身可行，但做完之后下一步的 `continue` 仍会撞 E16，那时 `status` 按新状态再判一次。只有 primary 本身必败时才整体改判。
+
+包装在 `readonly_checksum_scope` 之内调用，严格只读。批处理不受影响：`batch` 只收本地目录，不会出现 E16。
+
+**已知残留**：
+
+- ① 原子 `xvt burn` 在远程 Job 上补下载遇到 E16 后，再跑一次仍会重下一遍、下完才报同样的错。它与下面的「标记的生命周期」同族。
+- ② ~~`status` 里排在插入点之前的少数分支，在标记残留时仍可能推荐 `continue`（当时写的是「只能靠手工破坏才走得到」）~~：2026-12-14 已由上面的最外层包装处理。当时的说法与实测不符，Agent 等待态在真实流程中可达。
+- ③ 预检失败时不拦。
+- ④ 探测到 E16 形状时只对这一次下载追加 `--audio-multistreams` 的修法 (c)，待决策。
+- ⑤ 转写入口的可读报错已由 PR-b 完成（见下节）。
+- **标记的生命周期**（2026-12-14 登记）：`import-translation`、`apply` 回填、`resume`（源 cue 有效时）、成功的 `rebuild-source` 都会清掉标记（[调研 M](E16_STATUS_LEFTOVERS_PLAN.md#不做的事)）；之后 `status` 照常推荐 `continue`，`continue` 再下载一遍、再撞 E16。根因在标记的生命周期，不在 `status` 的导航。
+- **E16 + 完成态 + `source_srt` 缺失**（构造可达：relink 成功后删掉 `source.srt`）：`status` 报 `complete` + `verify`，`continue` 退出码 3，而 `resume` 能修好并清掉标记。这是转写腿包装在 E16 时有意让路留下的角落。
+- **relink 之后 Job 已完成，但 E16 标记还在**：`continue` 仍以退出码 3 拒绝。
+- **CLI 成功路径里硬编码的「xvt continue」提示**（既有）：这些提示不经过恢复计划，最外层包装管不到。`set-max-resolution` 在 E16 Job 上退出码 0，并提示运行 `continue` 重烧，照做退出码 3（已实测）；`translate`、`retranslate-cues` 的 API 模式成功后提示「继续烧录: xvt continue」，同类（读码）。可以改走 `_print_recovery_navigation`。
 
 ### 转写入口的无声源拒绝（E16 PR-b）
 
@@ -393,15 +427,30 @@
 3. `media_info` checksum 有效；
 4. 其内容严格 `has_audio is False` 且 `format_name != "remote"`（合成的远程元数据没真下载过）。缺键、类型不对或 JSON 解析失败一律不命中。
 
+第 3、4 两条是「已登记的媒体元数据说没有音轨」，2026-12-14 抽成唯一只读 helper `pipeline.common.registered_media_has_no_audio(job)`（命中时返回 `media_info` 记的路径），`source_no_audio_failure` 逐字等价地改调它，`status` 的 `rebuild-source` 推荐守卫也用它（见下文），不得就地重造。它只看登记的元数据，不现场探测，也不核对它与将被复用的媒体是否同一份文件。
+
 任何一次跑通 normalize 都会把 `NORMALIZE_AUDIO` 置为 SUCCEEDED，谓词随之解除，不会残留。
 
-**`status` 的判定顺序**（`_build_recovery_plan` 的 `source_cues is None` 块）：T7 守卫 → **无声源失败** → `source_rebuild_requested` 未完成 → 对齐置信度死局 → 对齐后 QA 死局 → 源字幕可续跑 / 转写 checkpoint 可续跑（两条 `retryable`）→ E16 → 远程「重新获取素材」的 `retryable` → `unrecoverable`。无声分支命中时先判 E16（防御性，与 T7 块内同构：`continue` 对 E16 最先拒绝），否则归 `manual_fix`，原因是「源媒体没有音轨（路径），当前 Job 无法生成源时间轴。」加 `silent_source_exit_hint`，`primary_command` 为 `None`（出口是新建 Job，要用户自己的字幕路径，没法替用户拼命令，与 T7 同理）。排在 T7 之后，因为 `continue` 先过 T7 守卫再转写；排在 `source_rebuild_requested` 之前，因为无声源上重跑 `rebuild-source` 必然再失败；也自然排在远程 `retryable` 之前，因为 `downloaded_media` 有效时 `continue` 直接复用同一份无声文件。CLI 失败路径打印的「恢复建议」与 `batch-continue` 汇总的 `recovery_plan.reason` 来自同一份计划，随之带上根因。
+**`status` 的判定顺序**（`_build_recovery_plan` 的 `source_cues is None` 块）：T7 守卫 → **无声源失败**（2026-12-14 起也含「重建在 normalize 之前中断、登记无声、没有 checkpoint」，见下文）→ `source_rebuild_requested` 未完成 → 对齐置信度死局 → 对齐后 QA 死局 → 源字幕可续跑 / 转写 checkpoint 可续跑（两条 `retryable`）→ E16 → 远程「重新获取素材」的 `retryable` → `unrecoverable`。无声分支命中时先判 E16（防御性，与 T7 块内同构：`continue` 对 E16 最先拒绝），否则归 `manual_fix`，原因是「源媒体没有音轨（路径），当前 Job 无法生成源时间轴。」加 `silent_source_exit_hint`，`primary_command` 为 `None`（出口是新建 Job，要用户自己的字幕路径，没法替用户拼命令，与 T7 同理）。排在 T7 之后，因为 `continue` 先过 T7 守卫再转写；排在 `source_rebuild_requested` 之前，因为无声源上重跑 `rebuild-source` 必然再失败；也自然排在远程 `retryable` 之前，因为 `downloaded_media` 有效时 `continue` 直接复用同一份无声文件。CLI 失败路径打印的「恢复建议」与 `batch-continue` 汇总的 `recovery_plan.reason` 来自同一份计划，随之带上根因。
 
 **`continue` / `resume` 不加提前拒绝**：重跑本地不用下载，远程 `downloaded_media` 有效时直接复用，只多一次 ffprobe 就会在 normalize 被同一个拒绝挡住，结果与提前拒绝相同；再加一道就多一处与 `_reject_silent_source` 同口径的判断。
 
 **`rebuild-source` 在改动 Job 之前拒绝无声源**：没有任何转写 checkpoint（`word_transcript` 与 `normalized_audio` 都不有效）时，ASR 必然需要音频。本地在现场探测 `job.input` 之后、写 `media.json` 之前，远程在探测可复用的下载文件之后，`has_audio` 为假即抛 `UserInputError`（退出码 2）：「源媒体没有音轨，无法用 ASR 重建源时间轴：{source}；本次未改动 Job。」此时不写 `media.json`、不摘登记、不改 config、不发事件、不 `save_job`。有转写 checkpoint 时不拦：沿用 checkpoint 不需要音频（本地判断刻意不复用把 `media_info` 也算进去的 `has_checkpoint`，「`media_info` 失效、`normalized_audio` 有效」照常成功）。远程 Job 没有可复用的下载文件时不拦，照旧重新下载。旧版本留下的「重建后无声失败」Job 再跑 `rebuild-source` 会被同一句拒绝，随后打印的恢复建议来自上面的无声分支，导向新建 Job。
 
-**已知残留**（详见 [方案「不做的事」](E16_STATUS_SILENT_SOURCE_PLAN.md#不做的事)）：① ~~本地 Job 原位换源文件后 `continue` / `resume` 不刷新 `media.json`，会带着旧的时长与画幅跑完~~——已由「[本地源媒体身份](#本地源媒体身份)」处理（[方案](LOCAL_SOURCE_IDENTITY_PLAN.md) PR1）：换源后还有工作要做的 `continue` 与 `resume` / `rebuild-source` 一律拒绝，出口是新建 Job；原子命令由 PR2 的「[CLI 命令入口门](#cli-命令入口门)」在分派之前拒绝；② 源字幕 QA 有 error 时推荐 `rebuild-source` 的分支用的 `_source_can_be_rebuilt` 不看音轨，理论上可能对无声源推荐它（`rebuild-source` 现在会不改 Job 直接拒绝，危害小；实测未找到触发路径）；③「合成 `media_info` + `xvt resume`」这条窄路径不被识别，落回原有行为（推断）；④ 远程 Job 没有可复用的下载文件时，`rebuild-source` 仍会先改 Job、重新下载，再在 normalize 失败（之后 `status` 给出的出口是对的）。PR-b 登记的四条残留（远程无声下载被推荐 `continue`、带字幕的 `rebuild-source` 遇无声源被反复推荐 `rebuild-source`、本地无声失败原因不点名、`--source-strategy asr` 两步才到出口）已由本节处理。
+**`status` 不推荐必然被上面那条拒绝挡下的 `rebuild-source`**（2026-12-14，[方案](E16_STATUS_LEFTOVERS_PLAN.md)）。判据 `recovery._silent_source_without_checkpoint`：`registered_media_has_no_audio` 命中，且 `word_transcript` 与 `normalized_audio` 都不有效，与 `rebuild-source` 自己的无声拒绝同口径。`media_info` 失效时无法静态判定，维持原样。它用在三处：
+
+- **`_source_can_be_rebuilt`**：命中时返回假，所有「可以用 ASR 重建」的推荐都随之不再给出。
+- **重建在 normalize 之前就中断**（`source_rebuild_requested` 为真，`NORMALIZE_AUDIO` 不是 FAILED，所以 `source_no_audio_failure` 不命中）：并入上面的无声分支，给同一份 `manual_fix`「源媒体没有音轨（路径），当前 Job 无法生成源时间轴。」加 `silent_source_exit_hint`，不给命令。只让 `_source_can_be_rebuilt` 返回假不够：那样会落到 `retryable` + `continue`，同样在 normalize 处失败，等于把一条必败命令换成另一条。
+- **源字幕 QA 有 error**：原本推荐 `rebuild-source` 的那一支，在登记无声、没有 checkpoint、非纯字幕 Job 时改给专用的 `manual_fix`：「源字幕 QA 有 error，而源媒体没有音轨（路径），无法用 ASR 重建时间轴；当前 Job 内也无法修复平台字幕的时间轴。请修好字幕后，用同一来源加 --subtitles 新建 Job。」附上源字幕 QA 报告，不给命令。不落到 `subtitle_qa_failure_guidance`：它说的「修复字幕后再继续」在这个 Job 里做不到（源文修订只改文本，`resegment` 要 ASR 的词级时间戳，源策略也改不回来），该函数本身不动；也不用 `silent_source_exit_hint`，它建议的正是这个 Job 已经在用、并且 QA 失败了的那条路。这一支只有远程平台字幕路径可达（例如 `--youtube-subtitles --source-strategy subtitles --burn`、源无音轨、平台字幕时间轴有 error）：用户自带的字幕有时间轴 error 时，在导入阶段就失败了。
+
+**已知残留**（详见 [方案「不做的事」](E16_STATUS_SILENT_SOURCE_PLAN.md#不做的事)）：① ~~本地 Job 原位换源文件后 `continue` / `resume` 不刷新 `media.json`，会带着旧的时长与画幅跑完~~——已由「[本地源媒体身份](#本地源媒体身份)」处理（[方案](LOCAL_SOURCE_IDENTITY_PLAN.md) PR1）：换源后还有工作要做的 `continue` 与 `resume` / `rebuild-source` 一律拒绝，出口是新建 Job；原子命令由 PR2 的「[CLI 命令入口门](#cli-命令入口门)」在分派之前拒绝；② ~~源字幕 QA 有 error 时推荐 `rebuild-source` 的分支用的 `_source_can_be_rebuilt` 不看音轨，可能对无声源推荐它（当时写「实测未找到触发路径」）~~：2026-12-14 找到真实触发路径（远程平台字幕时间轴有 error、源无音轨）并已处理，见上一段；③「合成 `media_info` + `xvt resume`」这条窄路径不被识别，落回原有行为（推断）；④ 远程 Job 没有可复用的下载文件时，`rebuild-source` 仍会先改 Job、重新下载，再在 normalize 失败（之后 `status` 给出的出口是对的）。PR-b 登记的四条残留（远程无声下载被推荐 `continue`、带字幕的 `rebuild-source` 遇无声源被反复推荐 `rebuild-source`、本地无声失败原因不点名、`--source-strategy asr` 两步才到出口）已由本节处理。
+
+2026-12-14 登记（详见 [方案「不做的事」与「实施记录」](E16_STATUS_LEFTOVERS_PLAN.md)）：
+
+- ⑤ `registered_media_has_no_audio` 不加「同源」条件：登记的 `media_info` 与 `rebuild-source` 实际复用的媒体可能不是同一份文件。加上同源条件后，「可复用媒体已失效、`media_info` 仍有效」时 helper 不命中，又会推荐那条先改 Job、再以退出码 2 失败的 `rebuild-source`，结果更糟，所以不加。远程 Job 在这种状态下重建会重新下载同一站点的无声视频，结局仍是失败，偏悲观的结论是对的。
+- ⑥ `media_info` 失效时，源字幕 QA error 那一支无法静态判定源有没有音轨，维持原样，仍可能推荐 `rebuild-source`：本地 Job 由它重新探测后在改动 Job 之前拒绝；远程 Job 没有可复用媒体时它会先重新下载、下载之后才失败（与 A 组残留④同族）。
+- ⑦ 非重建的 Job 在 normalize 之前中断、登记无声、没有 checkpoint 时，`status` 仍给 `retryable` + `continue`（读码）。`continue` 会在 normalize 入口以正确的诊断失败一次，之后 `status` 进入无声分支；只多失败一次、诊断准确，可以接受。
+- ⑧ 远程 Job 用 `--subtitles` 传入的用户字幕导入失败后，`status` 推荐 `retryable` + `continue`，`continue` 必然以退出码 2 再失败，恢复建议又是 `continue`（已实测，overlap 与 outside_media 都复现）。本地 Job 同一场景给 `unrecoverable`，两边口径不一致。与无声无关，同属「推荐必败命令」一类，另行处理。
 
 ## 源媒体搬家后的路径重指
 
@@ -471,7 +520,7 @@
   - 内部计划是 `complete`，且没有剩余工作（`workflow_has_pending_work` 为假，或 Job 没有 workflow）：**保持 `complete`，只在原因后加注**「注意：本地源媒体在 Job 创建后被换成了内容不同的文件：{path}。交付物对应原文件；要处理新文件，请用它新建 Job。」交付物对应原文件，目标已经达成；改判失败会违背批处理「不把已达成目标的条目改写成 failed」的原则，让 `batch-continue` 永远返回 6。
   - 其余（`awaiting_input`、`retryable`、`manual_fix`，以及「`complete` 但转写腿要修」）：**改判 `manual_fix`、不给命令**。原因换成谓词文案；按白名单清空 `primary_command`、`prerequisite_commands`、`alternative_commands`、`input_paths`、`report_paths`、`advance_steps`；`current_stage`、`completed_stages`、`reusable_artifacts` 等状态字段保留，与 T7、无声源等 `manual_fix` 分支一致。烧录 Job 换源后原本是「烧录派生指纹已失效」的 `retryable`，也改为 `manual_fix`。
   - `status` 保持只读，不重新绑定身份。
-  - 这一层是最外层，组合顺序为 base → 转写腿包装（`recovery._with_transcription_leg_check`）→ `media_info` 包装（`recovery._with_media_info_check`，2026-12-13 起）→ 本层：`_with_local_source_check(job, _with_media_info_check(job, _with_transcription_leg_check(job, base)))`。源被换时以源身份的结论为准，与 `continue` 入口先判源身份同序。转写腿那一层见「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」，`media_info` 那一层见「[渲染腿的 `media_info` 补回与第五道拒绝](#渲染腿的-media_info-补回与第五道拒绝)」。
+  - 组合顺序为 base → 转写腿包装（`recovery._with_transcription_leg_check`）→ `media_info` 包装（`recovery._with_media_info_check`，2026-12-13 起）→ 本层 → E16 包装（`recovery._with_source_audio_missing_check`，2026-12-14 起）：`_with_source_audio_missing_check(job, _with_local_source_check(job, _with_media_info_check(job, _with_transcription_leg_check(job, base))))`。本层原是最外层；E16 包装只出自远程 Job，与本层互斥，叠在外面不改变本层的结论。源被换时以源身份的结论为准，与 `continue` 入口先判源身份同序。转写腿那一层见「[转写腿修复的导航与 `media_info` 补回](#转写腿修复的导航与-media_info-补回)」，`media_info` 那一层见「[渲染腿的 `media_info` 补回与第五道拒绝](#渲染腿的-media_info-补回与第五道拒绝)」，E16 那一层见「[E16 标记还在时 `status` 的最外层包装](#e16-标记还在时-status-的最外层包装)」。
 - **`continue`**：在 E16 提前拒绝与 T7 守卫**之前**判定，与「还有没有工作」在同一个只读记忆化作用域里算（烧录 Job 的指纹回退不会再读一遍源文件）。命中且 `workflow_has_pending_work` 为真：任何写盘之前以 `UserInputError`（退出码 2）拒绝，Job 一个字节都不改。命中但没有剩余工作：照旧以 complete 返回，不消费源，与 `status` 的加注同口径。E16 只管远程 Job，本判定只管本地 Job，两者互斥。入口拒绝（本判定、E16、T7，以及 2026-12-13 起的第四道「转写腿补不回」与第五道「渲染腿 `media_info` 补不回」）的唯一实现是 `workflow.continue_entry_check`，带 `--acknowledge-*` 时在写确认记录之前预判（见下文「[`continue` 入口的五道拒绝与确认参数预判](#continue-入口的五道拒绝与确认参数预判)」）。
 - **`resume`**：入口判定排在 T7 之前，命中即拒绝（退出码 2），不看剩余步骤：它显式重做转写腿，必然消费源文件。拒绝顺序是 源核验 → T7 → 转写腿补不回 → 重新绑定。
 - **`rebuild-source`**：在「纯字幕 Job 不支持」之后、其余校验与无声源拒绝之前判定，命中即拒绝（退出码 2），不写盘。统一拒绝、不允许在旧 Job 上对新文件重建：旧 Job 里的导入译文、用户意图记录与源字幕配置都属于原文件。
@@ -595,7 +644,7 @@
 
 **`continue`**：入口第四道，见上一节。被放行时 `continue_workflow` 照旧进 `resume_job`，由它补回。转写腿不需要修、而推进计划需要 `media_info` 的 Job，由渲染腿的补回处理，见下一节。
 
-**`status`：外层包装 `recovery._with_transcription_leg_check`**。它是三层外层包装里最内的一层，之外依次是 `media_info` 包装与源身份包装（见「[各入口与判定顺序](#各入口与判定顺序)」），只处理 `source_cues` 有效、`transcription_leg_needs_repair` 为真的 Job，其余原样返回。E16 命中时整个包装原样返回，因为 `continue` 先报 E16。规则：
+**`status`：外层包装 `recovery._with_transcription_leg_check`**。它是四层外层包装里最内的一层，之外依次是 `media_info` 包装、源身份包装与 E16 包装（见「[各入口与判定顺序](#各入口与判定顺序)」），只处理 `source_cues` 有效、`transcription_leg_needs_repair` 为真的 Job，其余原样返回。E16 命中时整个包装原样返回，因为 `continue` 先报 E16；这时 base 里的必败命令交给最外层的 E16 包装改判或滤掉。规则：
 
 1. **base 是 `complete`**：只在 `source_srt` 失效时改判。
    - 谓词为 `None`：改判 `retryable`，原因「源字幕 SRT 缺失或失效，continue 会用现有 source cues 重新生成。」，`primary_command` 是 `continue`，原子 Job 是 `resume`。
@@ -604,7 +653,7 @@
 2. **base 的 `primary_command` 会进入修复、且谓词返回原因**：改判 `manual_fix`、不给命令。「会进入修复」按命令动词判定：`shlex.split` 之后第二个 token 是 `continue`（含带 `--acknowledge-*` 的）或 `resume`，或者是带 `--continue` 的 `apply`。
 3. **primary 不会进入修复**（`rebuild-source`、`drop-source-revisions`、`relink-*`、不带 `--continue` 的 `apply` 等真出口）：不改判。但谓词返回原因时，`prerequisite_commands` / `alternative_commands` 里按同一动词判定会进入修复的命令必然被拒，会被滤掉，其余字段原样保留。例如语义校对源文可疑时备选的 `apply … --continue` 与 `continue --acknowledge-translation-review`，以及成品可重新关联时备选的 `continue`。
 
-改判 `manual_fix` 时与另两层外层包装共用 `_manual_fix_without_commands`，按同一份六字段白名单清空；按动词切分命令的 `_command_tokens` 与 `media_info` 包装共用。包装必须在 `readonly_checksum_scope` 之内调用，严格只读。
+改判 `manual_fix` 时与其余外层包装共用 `_manual_fix_without_commands`，按同一份六字段白名单清空；按动词切分命令的 `_command_tokens` 与 `media_info` 包装、E16 包装共用。包装必须在 `readonly_checksum_scope` 之内调用，严格只读。
 
 **批处理**：规则 1 让「complete 但 `source_srt` 失效」不再报 complete，批处理里的 `_GOAL_ARTIFACT_KINDS_OUTSIDE_PLAN` 特例随之删除，见「[已完成条目的产物失效分类](#已完成条目的产物失效分类)」。
 
@@ -672,7 +721,7 @@
 
 这些命令都不就地补回：否则 `apply --check` 会无锁写盘，`set-max-resolution` 的 no-op 也会写盘。
 
-**`status`：外层包装 `recovery._with_media_info_check`**，夹在转写腿包装与源身份包装之间。只处理同时满足以下条件的 Job，其余原样返回：`media_info` 失效、`media_info_needed` 为真、`source_cues` 有效、转写腿不需要修（要修的交给转写腿包装）、E16 未命中（`continue` 先报 E16）。源已被换时，既不可补回、`media_info_restore_blocker` 也不看换源，原样返回，交给外层的源身份包装。规则：
+**`status`：外层包装 `recovery._with_media_info_check`**，夹在转写腿包装与源身份包装之间（源身份包装之外还有最外层的 E16 包装）。只处理同时满足以下条件的 Job，其余原样返回：`media_info` 失效、`media_info_needed` 为真、`source_cues` 有效、转写腿不需要修（要修的交给转写腿包装）、E16 未命中（`continue` 先报 E16）。源已被换时，既不可补回、`media_info_restore_blocker` 也不看换源，原样返回，交给外层的源身份包装。规则：
 
 1. **可补回**（`media_info_restorable`）：
    - `complete`：primary 是 `verify`（`media_info` 失效时退出码 5）时换成 `xvt resume JOB`，原因加注「注意：media.json 已失效，先运行 resume 补回。」category 保持 complete，批处理照旧复用。
@@ -714,13 +763,13 @@
 - **源文修订预检在 `media_info` 失效时静默降级**：`revision._source_qa_context` 取不到 `media_info` 时不查时长越界，`apply-source-review-fixes` 因此被列为不读 `media_info` 的命令。
 - **`resegment-translation` 不走源画幅的唯一取法（既有）**：它直读 `media_info` 的原始宽高，不经 `translation_source_media` 与 `render.effective_dimensions`，不认 `burn_media`，也不按 `max_resolution` 折算。
 - **带 `--burn-media` 的完成态 Job 丢了 `media.json`（既有）**：译文侧不需要 `media_info`（`media_info_needed` 为假），新包装不管，`status` 仍推荐 `verify`，而 `verify` 以退出码 5 失败。
-- **E16 叠加等待态（既有）**：`_recovery_for_workflow` 的等待分支排在 E16 之前，「E16 + Agent 翻译等待」时 `status` 推荐 `continue`，`continue` 以退出码 3 失败。转写腿包装遇 E16 原样返回，测试 `test_e16_base_is_kept` 钉住的是包装不改它，不是这条推荐正确。状态是合成的，现实中较难出现。
+- ~~**E16 叠加等待态（既有）**：`_recovery_for_workflow` 的等待分支排在 E16 之前，「E16 + Agent 翻译等待」时 `status` 推荐 `continue`，`continue` 以退出码 3 失败（当时写「状态是合成的，现实中较难出现」）~~：2026-12-14 已由「[E16 标记还在时 `status` 的最外层包装](#e16-标记还在时-status-的最外层包装)」处理。这个状态在真实流程中可达（远程烧录 Job 补下载撞 E16 后运行 `translate --provider agent`）；`test_e16_base_is_kept` 仍钉住转写腿包装在 E16 时让路，另断言整体结果改判为 E16 的 `manual_fix`。
 - **只丢源选择记录且 `media.json` 补不回（既有）**：已完成 Job 只丢源选择记录时 `status` 有意保持 complete（交付物都在），此时 `continue` 修转写腿会以退出码 2 被第四道拒绝（改动前同样是退出码 2，报的是 `ValueError`）。
 - **远程 Job 不自愈 `media_info`**：可以用已下载的媒体探测或按 `remote_info` 合成，未实测，只让各处给出同一句出口。
 - **cues 失效时 `status` 偏悲观**：报 `unrecoverable`，`continue` 却能重新导入用户字幕。根因在 `source_cues is None` 块里 `resumable` 的定义。
 - **PR1 之前的存量 Job 丢了 `media.json` 与源 SRT 只能新建**：没有身份，不补回。其中带烧录 v2 proof 的本可以用 proof 的 `source_media_checksum` 核验源文件后补回，2026-12-13 决定本次不做。
 - **源文件存在但不可读**：谓词按「现存文件」判，放行后探测失败，`status` 仍可能推荐必然失败的 `continue`。
-- **`apply --continue` 遇 E16 / T7 / 转写腿补不回**：门只补了源身份这一道。其余三道成立时，apply 那一半仍先写盘，再由 `continue_workflow` 拒绝。结果等同分开跑 `apply` 再跑 `continue`，写入的是用户回填的合法结果，不属于「拒绝后改写 Job」。转写腿补不回时 `status` 已不再推荐这条命令（包括备选位），只在用户自己敲出来时出现。`media.json` 失效时，`apply` 那一半自己就要读 `media_info`，先写盘再在译文 QA 处失败，到不了第五道，见上面「原子命令先付费或先写盘、再失败」。
+- **`apply --continue` 遇 E16 / T7 / 转写腿补不回**：门只补了源身份这一道。其余三道成立时，apply 那一半仍先写盘，再由 `continue_workflow` 拒绝。结果等同分开跑 `apply` 再跑 `continue`，写入的是用户回填的合法结果，不属于「拒绝后改写 Job」。转写腿补不回或 E16 命中时 `status` 已不再推荐这条命令（包括备选位；E16 见「[最外层包装](#e16-标记还在时-status-的最外层包装)」），只在用户自己敲出来时出现。`media.json` 失效时，`apply` 那一半自己就要读 `media_info`，先写盘再在译文 QA 处失败，到不了第五道，见上面「原子命令先付费或先写盘、再失败」。
 - **重新绑定期间按 Ctrl-C**：重新绑定发生在 `cli_completed` 之后，这时中断会落进 `_execute` 的中断分支，再发一条 interrupted 的 `cli_failed`、退出码 130，一次调用出现两个终态。窗口很窄（不哈希，只有 `stat`、两次读 `job.json` 与一次原子写），不处理。
 - **Job 目录被整体搬走时不重新绑定（既有行为的连带）**：`save_job` 写的是 `output_root/jobs/<id>/job.json`，不是用户传入的路径；门比对的是用户路径的字节，看不到变化，于是不绑。保守方向，不会误绑。
 - **畸形 `job.json` 打 traceback（既有）**：`{"schema_version": []}` 让 `load_job` 抛 `TypeError`，逃出门的静默捕获与 `_execute` 的异常处理；新旧代码上同样崩，与门无关。
