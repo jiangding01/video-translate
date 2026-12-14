@@ -8,7 +8,7 @@
 
 ## 日期目录
 
-- [2026-11-29](#2026-11-29)（7 条）
+- [2026-11-29](#2026-11-29)（9 条）
 - [2026-11-28](#2026-11-28)（5 条）
 - [2026-11-02](#2026-11-02)（1 条）
 - [2026-11-01](#2026-11-01)（3 条）
@@ -23,6 +23,10 @@
 - [2026-10-04](#2026-10-04)（1 条）
 
 ## 2026-11-29
+
+2026-11-29 **T7：源侧修订在源 cue 重新生成前先拒绝，新命令 `xvt drop-source-revisions JOB`。** 源 cue 有登记却丢失，而源文修订或重分段仍有效时，重新生成必然回退修订并重译。唯一只读谓词 `pipeline.common.source_revisions_at_risk` 命中时，`continue` / `resume` 以退出码 2 拒绝（Job 不改），`status` 归 `manual_fix`（块首、先判 E16），出口是放回备份或放弃命令（只摘两项登记，不删文件）；`rebuild-source` 与 `batch-continue` 零改动。放回备份要在放弃之前。残留：修订文件与记录一并丢失、只有译文人工修订时仍静默重新生成。29 条新测试，变异全杀，`/check` 一轮无高/中问题。见 [方案](docs/SOURCE_REVISION_REGEN_GUARD_PLAN.md)。
+
+2026-11-29 **E16 PR-b：需要转写的本地 Job 遇无声源，在转写入口给可读报错。** `transcription/local._reject_silent_source` 在 `_normalize_audio` 调 ffmpeg 之前判定：`media_info` 与 source 同源（`path == str(source)`、非合成的 `format_name="remote"`）且 `has_audio` 为假时，拒绝前**现场 `probe_media` 复核**（`resume` / `continue` 读旧 `media.json`，用户可能换了文件），仍无音轨才抛 `UserInputError`（退出码 2）；复核失败不拦、不刷新 `media.json`。出口按 `job.config["subtitles"]` 分两种：没给源字幕提示新建 Job 加 `--subtitles`；给了则提示去掉 `--align-subtitles` / `--source-strategy asr` / `rebuild-source --strategy asr`。失败记在 `NORMALIZE_AUDIO`，`error_category=invalid_input`，本地 Job 的 `status` 归 `unrecoverable`。`media_info` 是 `_normalize_audio` 的 keyword-only 无默认参数。两轮 `/check`（第一轮 MEDIUM-1 两种文案、MEDIUM-2 复核已修，第二轮无问题），变异 9 + 5 个全被杀，新增 11 个用例。**残留（待决策）**：远程 Job 无声而下载闸门没拦时 `status` 仍推荐 `continue`；带字幕的 `rebuild-source --strategy asr` 遇无声源时 `status` 仍推荐它；`status` 原因文案不点出「没有音轨」；`run --source-strategy asr` 无 `--subtitles` 时两步才到出口。见 [方案](docs/E16_SILENT_DOWNLOAD_PLAN.md)、[恢复契约](docs/RECOVERY.md#转写入口的无声源拒绝e16-pr-b)。
 
 2026-11-29 **E16 PR-a：远程直接下载拿到无声视频时 fail closed，并指出根因。** 成因有两种机制（[调研报告](docs/reviews/e16-silent-video-download-2026-11-29.md)）：格式清单没标注编码，yt-dlp 把纯视频流当成「视频+音频」而不合并音频；合并时丢弃音轨。修复前「平台字幕或源字幕加 `--burn`」会静默跑完、交出无声成品，需要转写的 Job 会失败但只给 ffmpeg stderr。**修法**：无 Cookie / 非 YouTube 的直接下载完成后，ffprobe 无音轨且 yt-dlp 清单确有音频格式（`_has_audio_format` 四条判据，第一条是 yt-dlp 判 `ba` 的谓词，能识别 HLS 音频组）就删文件、抛 `SourceAudioMissingError`（退出码 3，文案以 `[source-audio-missing]` 开头）；远程视频本身无声或预检失败时不拦。唯一只读谓词 `pipeline.common.source_audio_missing_failure`（任意 stage FAILED 且 error 带标记，下载失败可能记在 ACQUIRE 或 RENDER）：`status` 归 `manual_fix` 且不给命令，`continue` 在下载之前以退出码 3 拒绝，`batch-continue` 不推进、条目标为 failed。出口：手动下载带音轨视频，用本地文件新建 `run`（有字幕加 `--subtitles`），升级 yt-dlp 后仍需新建 Job。两轮 `/check` 通过，10 个变异全被杀。**残留**：原子 `burn` 补下载遇到后再跑仍重下一遍；`status` 插入点之前的少数分支可能推荐 `continue`（会被拒绝兜底）。见 [方案](docs/E16_SILENT_DOWNLOAD_PLAN.md)、[发现 E16](docs/REVIEW_FINDINGS_2026_11_01.md)、[恢复契约](docs/RECOVERY.md#下载到无声视频e16source_audio_missing)。
 

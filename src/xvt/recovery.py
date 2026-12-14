@@ -439,8 +439,28 @@ def _qa_report_has_errors(report: dict[str, Any]) -> bool:
     return any(isinstance(issue, dict) and issue.get("severity") == "error" for issue in issues)
 
 
+def _silent_source_without_checkpoint(job: Job, valid_artifacts: dict[str, Path]) -> str | None:
+    """登记的 ``media_info`` 说源没有音轨、且没有转写 checkpoint 时返回无声源路径。
+
+    与 ``rebuild-source`` 自己的无声拒绝同口径：有 ``word_transcript`` 或
+    ``normalized_audio`` 时沿用 checkpoint、不需要音频，它不拒。``media_info`` 失效时
+    ``status`` 无法静态判定，返回 ``None``（维持现状）。
+    """
+
+    from xvt.pipeline.common import registered_media_has_no_audio
+
+    if {"word_transcript", "normalized_audio"} & valid_artifacts.keys():
+        return None
+    return registered_media_has_no_audio(job)
+
+
 def _source_can_be_rebuilt(job: Job, valid_artifacts: dict[str, Path]) -> bool:
     if job.config.get("input_kind") == "subtitle":
+        return False
+    # 无声源、又没有转写 checkpoint：rebuild-source 会在改动 Job 之前以退出码 2 拒绝
+    # （本地与远程有可复用媒体时现场探测；远程可复用媒体已失效时重下同一站点的无声视频，
+    # 结局仍是失败），推荐它就是推荐一条必然失败的命令。
+    if _silent_source_without_checkpoint(job, valid_artifacts) is not None:
         return False
     if (
         "media_info" in valid_artifacts
@@ -777,13 +797,14 @@ def build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
         base = _build_recovery_plan(job)
         base = _with_transcription_leg_check(job, base)
         base = _with_media_info_check(job, base)
-        return _with_local_source_check(job, base)
+        base = _with_local_source_check(job, base)
+        return _with_source_audio_missing_check(job, base)
 
 
 def _manual_fix_without_commands(base: RecoveryPlan, reason: str) -> RecoveryPlan:
     """改判 ``manual_fix``：原因换成 ``reason``，按白名单清空命令与路径字段。
 
-    ``current_stage`` 等状态字段保留，与其他 ``manual_fix`` 分支一致。三层外层包装共用。
+    ``current_stage`` 等状态字段保留，与其他 ``manual_fix`` 分支一致。外层包装共用。
     """
 
     return replace(
@@ -802,8 +823,8 @@ def _manual_fix_without_commands(base: RecoveryPlan, reason: str) -> RecoveryPla
 def _command_tokens(command: str | None) -> list[str] | None:
     """推荐命令按 shell 规则切分；``tokens[1]`` 是命令动词。切不开或没有动词时返回 ``None``。
 
-    按动词判定命令的 helper（``_command_enters_transcription_repair`` 与
-    ``_command_reads_media_info``）共用这一份。
+    按动词判定命令的 helper（``_command_enters_transcription_repair``、
+    ``_command_reads_media_info`` 与 ``_command_hits_source_audio_missing``）共用这一份。
     """
 
     if not command:
@@ -941,7 +962,7 @@ _MEDIA_INFO_UNRESTORABLE_NOTE = "注意：media.json 已失效且无法补回；
 def _with_media_info_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
     """``media_info`` 失效、而译文侧需要它时，在内部判定的外层改写计划。
 
-    组合顺序 base → 转写腿包装 → 本包装 → 本地源身份包装。只处理 ``media_info`` 失效、
+    组合顺序 base → 转写腿包装 → 本包装 → 本地源身份包装 → E16 包装。只处理 ``media_info`` 失效、
     ``media_info_needed`` 为真、``source_cues`` 有效且转写腿不需要修的 Job（转写腿要修的交给
     转写腿包装；远程下载中断时 cues 无效，原样返回）；E16 命中时原样返回（``continue``
     先报 E16）。源已被换时既不可补回、``media_info_restore_blocker`` 也不看换源，原样返回，
@@ -1075,6 +1096,106 @@ def _with_local_source_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
     return _manual_fix_without_commands(base, check.reason)
 
 
+def _command_hits_source_audio_missing(command: str | None, *, rebuild_redownloads: bool) -> bool:
+    """按命令动词判定：E16 命中时照这条命令做，会不会必然撞上 E16 而失败。
+
+    - ``continue``（含带 ``--acknowledge-*`` 的）：``continue_entry_check`` 判 E16 时不看
+      剩余工作，只要标记还在就以退出码 3 拒绝；
+    - 带 ``--continue`` 的 ``apply``：回填之后进 ``continue_workflow``，同上；
+    - ``rebuild-source``：只在 ``rebuild_redownloads`` 为真（有烧录目标的远程 Job、没有
+      checksum 有效的 ``source_video`` / ``downloaded_media``）时算——它必然重新下载视频、
+      再撞 E16。有可复用媒体时它不下载，并会清掉标记，是可行出口；没有烧录目标时它只下载
+      音频，E16 闸门不在那条路上。
+
+    ``resume`` 不算：cues 有效时它成功并清掉标记，只有条件地失败。刻意不复用
+    ``_command_enters_transcription_repair``，它把 ``resume`` 也算进去了。
+    """
+
+    tokens = _command_tokens(command)
+    if tokens is None:
+        return False
+    verb = tokens[1]
+    if verb == "continue":
+        return True
+    if verb == "apply":
+        return "--continue" in tokens[2:]
+    if verb == "rebuild-source":
+        return rebuild_redownloads
+    return False
+
+
+_SOURCE_AUDIO_MISSING_NOTE = (
+    "注意：此前下载到的视频没有音轨（该站点提供了音频格式，yt-dlp 合并时丢弃了音轨），"
+    "continue 与需要重新下载视频的命令都会以 E16 诊断（退出码 3）失败，已从推荐中移除。"
+)
+
+
+def _with_source_audio_missing_check(job: Job, base: RecoveryPlan) -> RecoveryPlan:
+    """E16 标记还在时，在全部判定的最外层滤掉必然撞上 E16 的命令。
+
+    组合顺序 base → 转写腿 → ``media_info`` → 本地源身份 → 本包装。本地源身份只管本地
+    Job、E16 只出自远程下载，两者互斥，叠放顺序不影响结果；放最外层是为了覆盖所有内层
+    给出的命令（``_build_recovery_plan`` 里有等待、qa_blocked、relink、重建未完成等分支
+    排在 E16 判定之前，两层内层包装在 E16 命中时也原样返回）。
+
+    - ``source_audio_missing_failure`` 不命中：原样返回。
+    - primary 会撞上（``_command_hits_source_audio_missing``）：整体改判为
+      ``_source_audio_missing_manual_fix`` 那一份 manual_fix，不给命令，与 ``continue``
+      退出码 3 的诊断一致；``advance_steps`` 保留，与 ``_recovery_for_workflow`` 里的 E16
+      分支同形。Agent 等待态也改判：回填会清掉标记，之后 ``continue`` 再下载一遍、再撞 E16。
+    - primary 不会撞上，而前置或备选里有会撞上的：保留 base，只滤掉那几条，并在原因后加注。
+    - 三处都没有会撞上的命令：原样返回。
+
+    必须在 ``readonly_checksum_scope`` 之内调用。严格只读。
+    """
+
+    from xvt.pipeline.common import source_audio_missing_failure
+
+    if source_audio_missing_failure(job) is None:
+        return base
+    parsed = urlparse(job.input)
+    workflow = get_workflow_config(job)
+    # 只有烧录目标的远程 Job 才会重下**视频**；E16 闸门只在视频下载上触发，没有烧录目标时
+    # rebuild-source 只下载音频，撞不上 E16。
+    rebuild_redownloads = (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.hostname)
+        and workflow is not None
+        and workflow.burn
+        and valid_artifact_path(job, "source_video") is None
+        and valid_artifact_path(job, "downloaded_media") is None
+    )
+
+    def hits(command: str | None) -> bool:
+        return _command_hits_source_audio_missing(command, rebuild_redownloads=rebuild_redownloads)
+
+    if hits(base.primary_command):
+
+        def rebased(category: str, reason: str, **data: Any) -> RecoveryPlan:
+            return replace(
+                _manual_fix_without_commands(base, reason),
+                category=category,
+                advance_steps=base.advance_steps,
+                **data,
+            )
+
+        return _source_audio_missing_manual_fix(rebased)
+    if not any(
+        hits(command) for command in (*base.prerequisite_commands, *base.alternative_commands)
+    ):
+        return base
+    return replace(
+        base,
+        reason=f"{base.reason}{_SOURCE_AUDIO_MISSING_NOTE}",
+        prerequisite_commands=tuple(
+            command for command in base.prerequisite_commands if not hits(command)
+        ),
+        alternative_commands=tuple(
+            command for command in base.alternative_commands if not hits(command)
+        ),
+    )
+
+
 def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
     job = job_or_file if isinstance(job_or_file, Job) else load_job(job_or_file)
     job_file = get_job_file(job).resolve()
@@ -1153,6 +1274,13 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
         # 同一份无声文件。出口是新建 Job、要用户自己的字幕路径，所以不给命令（与 T7 同理）。
         # 分支内先判 E16（防御性）：continue 对 E16 最先拒绝，写法与 T7 块内同构。
         silent_source = source_no_audio_failure(job)
+        if silent_source is None and job.config.get("source_rebuild_requested") is True:
+            # 重建在 normalize 之前就中断（NORMALIZE_AUDIO 不是 FAILED，上面的谓词不命中），
+            # 而登记的 media_info 说源没有音轨、又没有转写 checkpoint：下面那条重试
+            # rebuild-source 会被它自己的无声拒绝挡下，跳过它又会落到 retryable + continue，
+            # 同样在 normalize 处失败。与上面同一份诊断，hint 的第一条规则正是
+            # source_rebuild_requested。
+            silent_source = _silent_source_without_checkpoint(job, valid_artifacts)
         if silent_source is not None:
             if source_audio_missing_failure(job) is not None:
                 return _source_audio_missing_manual_fix(plan)
@@ -1325,13 +1453,13 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
             )
         source_has_errors = bool(source_report and _qa_report_has_errors(source_report))
         translated_has_errors = bool(translated_report and _qa_report_has_errors(translated_report))
-        if (
+        source_rebuild_candidate = (
             source_has_errors
             and not translated_has_errors
             and job.config.get("source_rebuild_requested") is not True
             and not _source_selection_is_asr(job, valid_artifacts)
-            and _source_can_be_rebuilt(job, valid_artifacts)
-        ):
+        )
+        if source_rebuild_candidate and _source_can_be_rebuilt(job, valid_artifacts):
             return plan(
                 "manual_fix",
                 "源字幕 QA 未通过，可以使用 ASR 在当前 Job 中重建时间轴；"
@@ -1342,6 +1470,24 @@ def _build_recovery_plan(job_or_file: Job | str | Path) -> RecoveryPlan:
                     "--strategy",
                     "asr",
                 ),
+                report_paths=(str(source_report_path),),
+            )
+        silent_source = (
+            _silent_source_without_checkpoint(job, valid_artifacts)
+            if source_rebuild_candidate and job.config.get("input_kind") != "subtitle"
+            else None
+        )
+        if silent_source is not None:
+            # 上一支因源无音轨、又没有转写 checkpoint 而不推荐 rebuild-source（它必然以退出码
+            # 2 拒绝）。也不落到 subtitle_qa_failure_guidance：「修复字幕后再继续」在这个 Job
+            # 里做不到——源文修订只改文本，resegment 要 ASR 的词级时间戳，源策略也改不回来。
+            # 出口是新建 Job，不给命令。
+            return plan(
+                "manual_fix",
+                f"源字幕 QA 有 error，而源媒体没有音轨（{silent_source}），无法用 ASR 重建"
+                "时间轴；当前 Job 内也无法修复平台字幕的时间轴。请修好字幕后，用同一来源加 "
+                "--subtitles 新建 Job。",
+                primary_command=None,
                 report_paths=(str(source_report_path),),
             )
         guidance = subtitle_qa_failure_guidance(job, job_file)
@@ -1839,9 +1985,12 @@ def _recovery_for_workflow(
     if source_audio_missing_failure(job) is not None:
         # E16 的第二个入口：烧录阶段补下载 `source_video` 拿到了无声视频（记为 RENDER
         # FAILED）。排在全部等待、repair_polish_draft、「源媒体不在登记路径」与 relink 之后，
-        # 落到下面任何 retryable + continue 之前；那些分支都不会被它抢掉，而它们真能成立时
-        # 是更好的出口。不限于「计划只剩 render / burn」：continue 只要谓词命中就在任何
-        # 下载之前拒绝，计划里还有 translate 等步骤时推荐 continue 同样必然失败。
+        # 落到下面任何 retryable + continue 之前。排在前面的那些分支照旧给出各自的 base，
+        # 但它们推荐的 continue / apply … --continue 在 E16 下同样必然失败，由最外层的
+        # `_with_source_audio_missing_check` 改判（primary 撞上时整体改判为本分支同一份
+        # manual_fix，例如 Agent 等待态）或滤掉（只有前置、备选撞上时，例如 relink 的备选
+        # continue）。不限于「计划只剩 render / burn」：continue 只要谓词命中就在任何下载
+        # 之前拒绝，计划里还有 translate 等步骤时推荐 continue 同样必然失败。
         return _source_audio_missing_manual_fix(plan, advance_steps=steps)
 
     if "translate" in steps or "import_translation" in steps:

@@ -549,7 +549,11 @@ class StatusWrapperTest(_LegFixtures):
         moved.rename(self.media)
 
     def test_e16_base_is_kept(self) -> None:
-        """E16 命中时包装原样返回：``continue`` 先报 E16，``status`` 不换上 media.json 的原因。"""
+        """E16 命中时本包装原样返回：``continue`` 先报 E16，``status`` 不换上 media.json 的原因。
+
+        base 推荐的 ``continue`` 在 E16 下必然失败，由最外层的 E16 包装整体改判为 E16 的
+        manual_fix（``docs/E16_STATUS_LEFTOVERS_PLAN.md`` 第 1 节）；本包装让路的意图不变。
+        """
 
         job_file = self._remote("--target-language", "zh-CN", "--provider", "agent")
         job = load_job(job_file)
@@ -561,9 +565,19 @@ class StatusWrapperTest(_LegFixtures):
 
         # base 推荐 continue（等待态）：规则 2 若不让 E16 优先，就会换成 media.json 的原因。
         with xvt.recovery.readonly_checksum_scope():
-            base = xvt.recovery._build_recovery_plan(load_job(job_file))
+            job = load_job(job_file)
+            base = xvt.recovery._build_recovery_plan(job)
+            self.assertEqual(xvt.recovery._with_transcription_leg_check(job, base), base)
         self.assertEqual(base.primary_command, f"xvt continue {job_file.resolve()}")
-        self.assertEqual(build_recovery_plan(job_file), base)
+        # 整体结果：最外层的 E16 包装改判为 E16 的 manual_fix，保留 advance_steps。
+        plan = build_recovery_plan(job_file)
+        self.assertEqual(plan.category, "manual_fix")
+        self.assertIn("没有音轨", plan.reason)
+        self.assertNotIn(_REMOTE, plan.reason)
+        self.assertIsNone(plan.primary_command)
+        self.assertEqual(plan.prerequisite_commands, ())
+        self.assertEqual(plan.alternative_commands, ())
+        self.assertEqual(plan.advance_steps, base.advance_steps)
         code, text = _cli("continue", str(job_file))
         self.assertEqual(code, 3, text)
         self.assertNotIn(_REMOTE, text.split("恢复建议")[0])

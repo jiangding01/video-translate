@@ -10,6 +10,11 @@
 
 ### Fixed
 
+- **下载到无声视频（E16）之后、或源媒体没有音轨时，`status` 不再推荐必然失败的命令。** 此前 E16 标记还在时，排在 E16 判定之前的分支照旧推荐 `continue`：例如远程烧录 Job 补下载撞上 E16 之后再运行 `translate --provider agent`，Job 停在等待回填，`status` 推荐 `continue`，`continue` 以退出码 3 失败，失败后的恢复建议又是 `continue`；`rebuild-source` 在远程 Job 上被反复推荐，每次真下载一遍再以退出码 3 失败。另外，远程 Job 用平台字幕、平台字幕时间轴有 error、源又没有音轨时，`status` 推荐 `rebuild-source`，它以退出码 2 拒绝，失败后的恢复建议仍是它。现在：
+  - **E16**：`status` 在最外层多一道判定。推荐的主命令会撞上 E16（`continue`，含 `--acknowledge-*`；`apply … --continue`；有烧录目标、又没有可复用下载文件的远程 Job 上的 `rebuild-source`）时，整体改报 E16 的 `manual_fix`、不给命令，等待回填的 Job 也一样（不再列出 `apply RESPONSE`：回填会清掉标记，之后 `continue` 再下载一遍、再失败）。主命令本身可行（例如 `relink-burned-output`）时保留它，只从前置与备选里去掉会撞上的命令，并在原因后注明。`resume`、有可复用下载文件时的 `rebuild-source` 不受影响。
+  - **无声源**：登记的媒体信息说源没有音轨、又没有可复用的词级转写或规范化音频时，`status` 不再推荐 `rebuild-source`。`rebuild-source` 在规范化音频之前被打断的 Job，改报与无声源失败同一份 `manual_fix`（点名源路径与出口）；源字幕 QA 有 error 的 Job 改报专用的 `manual_fix`：当前 Job 内修不了，出口是修好字幕后用同一来源加 `--subtitles` 新建 Job，附上 QA 报告。
+  - 不新增事件、artifact 或参数，Job schema 不变。仍未处理的（标记被回填、`import-translation`、`resume` 或成功的 `rebuild-source` 清掉之后，`continue` 再下载一遍；CLI 成功路径里硬编码的「xvt continue」提示等）见 [恢复契约](docs/RECOVERY.md#e16-标记还在时-status-的最外层包装)。详见 [方案](docs/E16_STATUS_LEFTOVERS_PLAN.md)。
+
 - **`media.json` 丢失后，`continue` 能核验源文件时自动补回；补不回时在推进之前说清楚，不再推荐必然失败的命令，也不再误报「字幕 QA 未通过」。** 上一条只在转写腿上补回 `media.json`。源字幕还在、转写腿不需要修的 Job（还剩渲染、等待 Agent 回填、语义校对等）此前一律在译文 QA 处失败：`status` 推荐 `continue`，`continue` 以退出码 2 失败；失败还被记成字幕 QA 失败，之后 `status` 报「字幕 QA 未通过」、`continue` 退出码 4，放回 `media.json` 也出不来；完成态只丢 `media.json` 时推荐的 `verify` 退出码 5；等待态推荐的 `apply` 先写入译文再失败。现在：
   - **`continue` 补回**：登记了源文件身份、源文件仍在原位的本地 Job，在推进之前重新探测补回（多一条 `artifact_created(media_info)` 事件）。**完成态 Job 也补回**，`continue` 由「什么都不做」变为补回后报完成。
   - **补不回时在写盘之前拒绝**：远程 Job、没有源身份的旧 Job、源文件不在登记位置，而推进计划还有烧录以外的步骤时，`continue` 入口多一道拒绝（由四道变为五道，`--acknowledge-*` 同样在写确认之前拒绝），退出码 2，原因与 `status` 逐字相同。**行为变化**：等待回填的 Job 由「继续等」（退出码 0）改为拒绝（退出码 2），`status` 由 `awaiting_input` 改为 `manual_fix`；`batch-continue` 里这类条目由等待变为失败，`--fail-on-waiting` 的退出码由 10 变为 6。只剩烧录时不拒绝。

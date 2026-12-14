@@ -305,6 +305,6 @@ uv run --no-sync xvt --help
 ### 残留
 
 - **P1：丢了 `media.json` 而 `source.srt` 还在、Job 还剩 `render` 步骤时死循环（审查实测）。** `status` 推荐 `continue`，`continue` 以退出码 2 失败（`translation QA requires checksum-valid media metadata`，`pipeline.common.translation_source_media`），失败后的恢复建议又是 `continue`。原子 `translate`、`import-translation`、`retranslate-cues` 同样失败（读码）；`source_suspect` 等待态的主出口 `apply-source-review-fixes` 遇补不回时很可能同类（推断）。根因：补回只在转写腿修复路径上，这类 Job 的转写腿不需要修。建议方向：渲染腿与原子命令读 `media_info` 时，按 `transcription_repair_blocker` 的口径补回或给出同一句出口。已列为 HANDOFF 待办第 1 条；2026-12-13 已由 [渲染腿方案](MEDIA_INFO_RENDER_LEG_PLAN.md) 处理。
-- **P2：E16 叠加等待态（既有）。** `_recovery_for_workflow` 的等待分支排在 E16 之前，`status` 推荐 `continue` 而 `continue` 以退出码 3 失败；`test_e16_base_is_kept` 钉住的是包装原样返回，不是这条推荐正确。
+- **P2：E16 叠加等待态（既有）。** `_recovery_for_workflow` 的等待分支排在 E16 之前，`status` 推荐 `continue` 而 `continue` 以退出码 3 失败；`test_e16_base_is_kept` 钉住的是包装原样返回，不是这条推荐正确。**已处理（2026-12-14）**：由 [E16 遗留小修方案](E16_STATUS_LEFTOVERS_PLAN.md) 在最外层加 E16 包装，整体改判 E16 的 `manual_fix`；该测试保留内层让路的断言，另断言整体结果。
 - **P3：只丢源选择记录且 `media.json` 补不回（既有）。** `status` 有意保持 complete，`continue` 以退出码 2 被第四道拒绝（改动前同样退出码 2）。
 - 远程 Job 不自愈 `media_info`；cues 失效时 `status` 偏悲观（报 `unrecoverable`，`continue` 却能重新导入字幕）；PR1 之前的存量 Job 丢了 `media.json` 与源 SRT 只能新建（决定 2）；源文件存在但不可读时 `status` 仍可能推荐必败的 `continue`；`continue` 在 relink 到副本的场景多整读一遍（偏差 1）。

@@ -137,7 +137,7 @@ if silent_source is not None:
 ## 不做的事
 
 - **不新增「撤销重建」或 `rebuild-source --strategy subtitles`**。调研在 Job 副本上验证过：把 `source_strategy` 改回 auto、删掉 `source_rebuild_requested` 后，`continue` 能以退出码 0 跑完，说明数据够用，缺的只是入口。但第 5 节已经阻止新的②发生，剩下的只是本版本之前已经卡住的 Job，`status` 现在会把它们正确导向新建 Job。为此加一个新命令面不值得；如果你认为值得，单独立项。
-- **修法 (c)**（`--audio-multistreams`）与 PR-a 的其他残留（原子 `burn` 补下载重下、预检失败不拦、插入点之前的分支）照旧挂在 HANDOFF。
+- **修法 (c)**（`--audio-multistreams`）与 PR-a 的其他残留（原子 `burn` 补下载重下、预检失败不拦、插入点之前的分支）照旧挂在 HANDOFF。其中「插入点之前的分支」已于 2026-12-14 由 [E16 遗留小修方案](E16_STATUS_LEFTOVERS_PLAN.md) 处理。
 - **`subtitle_resumable` 不动**。它只认 `input_kind == "subtitle"`（`recovery.py:818-820`），与本问题无关。
 - **原位换源文件后 `media.json` 过期**（第二轮审查 N1 发现，早于本方案存在）：本地 Job 的 `continue` / `resume` 不刷新 `media.json`，换了源文件后会带着旧的时长和画幅跑完。本方案只保证不推荐这条路径；问题本身登记进 HANDOFF，另行立项。**已处理（2026-12-12）**：由 [本地源媒体身份方案](LOCAL_SOURCE_IDENTITY_PLAN.md) PR1 处理，换源后还有工作要做的 `continue` 与 `resume` / `rebuild-source` 一律拒绝，`status` 归 `manual_fix`（已完成的 Job 保持 complete 并加注）；原子命令由 PR2 的 [CLI 命令入口门](LOCAL_SOURCE_CLI_GATE_PLAN.md)（2026-12-13）在执行之前拒绝。
 - **「合成 `media_info` + `xvt resume`」这条窄路径**（推断）：会跳过拒绝，落到 ffmpeg 报错。这时 `media_info` 是合成的（`format_name == "remote"`），谓词不命中，`status` 退回原有行为，不会比现在更差。登记为残留。
@@ -288,4 +288,4 @@ uv run --no-sync xvt --help
   - 谓词与 `status` 的用例没有分散进 `test_source_audio_missing.py` / `test_recovery.py`，集中放在新文件 `tests/test_silent_source_status.py`：这些用例要真跑 ffprobe 才能得到真实的 `has_audio=False`，而 `test_source_audio_missing.py` 的 `_StubbedRemote` 会把 ffprobe 一并桩掉。新文件只替换 `inspect_remote` / `download_remote_media`（网络）与 ASR。
   - 造无声 / 有音轨小视频的 lavfi helper（`make_lavfi_media`、`media_tools_available`）放进共享的 `tests/ffmpeg_support.py`，供两个测试文件共用；视频编码用 FFmpeg 内置 `mpeg4`，不依赖 libx264。
 - 审查与验证：方案经两轮独立 subagent 对抗审查（修订记录见上两节）；代码经一轮 `/check`，无阻断 / 高 / 中问题。「测试」节变异清单逐项注入，加上一项「asr 行排到 rebuild 行之前」，共 12 项，每项至少让一条测试变红，还原后 `git diff -- src` 与注入前逐字节相同。真实 CLI 复跑 (a)–(e)、② 与旧 Job（本地 `out-b`、远程 `out-r1` 的副本），`status` 输出与第 3、5 节一致。
-- 残留：见「不做的事」，另加一条实施时确认的：源字幕 QA 有 error 时推荐 `rebuild-source` 的分支（`recovery.py` 约 1030–1045 行）用的 `_source_can_be_rebuilt` 不看音轨，理论上可能对无声源推荐它；`rebuild-source` 现在会不改 Job 直接拒绝，危害小，实测未找到触发路径。全部残留已登记进 HANDOFF「下一步待办」第 1 条。
+- 残留：见「不做的事」，另加一条实施时确认的：源字幕 QA 有 error 时推荐 `rebuild-source` 的分支（`recovery.py` 约 1030–1045 行）用的 `_source_can_be_rebuilt` 不看音轨，理论上可能对无声源推荐它；`rebuild-source` 现在会不改 Job 直接拒绝，危害小，实测未找到触发路径。**已处理（2026-12-14）**：[E16 遗留小修方案](E16_STATUS_LEFTOVERS_PLAN.md) 找到了真实触发路径（远程平台字幕时间轴有 error、源无音轨），`_source_can_be_rebuilt` 改看登记的音轨，这一支改给专用的 `manual_fix`。全部残留已登记进 HANDOFF「下一步待办」第 1 条。
