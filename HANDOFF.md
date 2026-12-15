@@ -1,6 +1,6 @@
 # 项目交接说明
 
-更新时间：2026-12-14（HEAD `3ebc9dd`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
+更新时间：2026-12-14（HEAD `931a431`，`main`，工作树干净；写于 Claude Opus 5.5 会话）
 
 2026-12-14 **E16 遗留小修：E16 标记还在时与无声源上，`status` 不再推荐必然失败的命令（原待办第 1 条的 X、Y 与 A 组残留②）。** `recovery` 外层包装由三层变四层，最外层 `_with_source_audio_missing_check`（与本地源身份互斥）：primary 按动词撞上 E16（`continue` 含 `--acknowledge-*`、`apply … --continue`、有烧录目标且没有可复用 `source_video` / `downloaded_media` 的远程 Job 上的 `rebuild-source`；`resume` 不算）就整体改判 E16 的 `manual_fix`，Agent 等待态也改判（用户决定）；只有前置 / 备选撞上时只滤并加注，不对称是有意的。原「P2 只能靠手工破坏」不对：远程烧录 Job 补下载撞 E16 后 `translate --provider agent` 即可达。新增唯一只读 helper `pipeline.common.registered_media_has_no_audio`（`source_no_audio_failure` 逐字等价改调它）；`_source_can_be_rebuilt` 看登记音轨；重建在 normalize 前中断且登记无声、无 checkpoint 并入无声分支；源字幕 QA 有 error 而源无声时给专用 `manual_fix`（出口是修好字幕加 `--subtitles` 新建 Job，只有远程平台字幕路径可达）。新增 12 例；`/check` 无高 / 中，四条低已修；方案变异 M1–M10 与补充全杀。残留见待办第 1 条。见 [方案](docs/E16_STATUS_LEFTOVERS_PLAN.md)、[恢复契约](docs/RECOVERY.md#e16-标记还在时-status-的最外层包装)。
 
@@ -79,7 +79,7 @@
 
 ### R 系列：架构改进与工程加固
 
-2026-08-02 的全量审查（基线 `ab28aff`）产出 [架构改进与工程加固技术方案](docs/ARCH_IMPROVEMENT_PLAN.md)，含 F1–F15 审查发现与 R1/R2/R3 分阶段任务。R1、R2 已全部完成，逐条记录见 [HANDOFF 历史档案](docs/HANDOFF_ARCHIVE.md)。
+2026-08-02 的全量审查（基线 `c710a72`）产出 [架构改进与工程加固技术方案](docs/ARCH_IMPROVEMENT_PLAN.md)，含 F1–F15 审查发现与 R1/R2/R3 分阶段任务。R1、R2 已全部完成，逐条记录见 [HANDOFF 历史档案](docs/HANDOFF_ARCHIVE.md)。
 
 - **R3 进度**：R3.1 已收尾（Phase 1/2/4a/4b/4c 完成，四条链路共用 `run_provider_batches`；Phase 5 已关闭），R3.2 已取消，R3.3 保持待评估。结论、理由与重新立项的触发条件以 [路线图](ROADMAP.md) 和 [架构改进与工程加固技术方案](docs/ARCH_IMPROVEMENT_PLAN.md) 为准。
 

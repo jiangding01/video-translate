@@ -1,6 +1,6 @@
 # 架构改进与工程加固技术方案（R 系列）
 
-本方案来自 2026-08-02 的一次项目全量审查（基线 `ab28aff`，482 测试 + 18 子测试全部通过，Ruff lint/format 全绿）。它把审查发现与设计改进整理为可独立交付的分阶段任务，按风险从低到高分为 R1（工程加固）、R2（CLI 与交互收敛）、R3（架构演进）三组。各项之间除显式标注外没有依赖，可以穿插进正常功能迭代。
+本方案来自 2026-08-02 的一次项目全量审查（基线 `c710a72`，482 测试 + 18 子测试全部通过，Ruff lint/format 全绿）。它把审查发现与设计改进整理为可独立交付的分阶段任务，按风险从低到高分为 R1（工程加固）、R2（CLI 与交互收敛）、R3（架构演进）三组。各项之间除显式标注外没有依赖，可以穿插进正常功能迭代。
 
 审查确认的核心结论：项目的关键取舍（时间轴单一来源、翻译只碰文本、checksum 恢复、本地优先、显式凭据）全部保留，本方案不触碰任何一条不可破坏约束。要解决的是**复杂度增长模式**问题：当前每个质量特性 × 每种 provider 模式 × 各自的恢复语义三个维度相乘，本方案的目标是把它变成加法。
 
@@ -19,7 +19,7 @@
 - 不在本方案内切换默认翻译质量（Agent 主链真实 E2E 后仍保持 standard + faithful，多样本对照后再评估）。
 - R3 各项在真实 polished E2E 验收完成前不启动实施，避免与质量闭环验收互相干扰。
 
-## 审查发现汇总（证据基线 `ab28aff`）
+## 审查发现汇总（证据基线 `c710a72`）
 
 | 编号 | 发现 | 证据 |
 | --- | --- | --- |
@@ -37,7 +37,7 @@
 | F12 | 人工修订要求用户手编 review JSON 的 `items[].text`，而 SRT 才是字幕行业通用可编辑格式 | Q6.1a/b 流程 |
 | F13 | `transcription.py` 等存在 150–250 行长函数（`_process_adaptive_media` 299–551 等） | `pipeline/transcription/local.py`（2026-10-20 拆包前为 `pipeline/transcription.py:299`） |
 | F14 | 真实 Job 复查：用户把导出到 Job 外的烧录成品移走后，`status` 误报"烧录尚未通过媒体 QA"（该 Job `media_qa=succeeded`），并推荐会触发完整重新编码的 `continue`；`verify` 的诊断（`artifact file is missing`）才是准确的 | `recovery.py:627` 将成品缺失与媒体 QA 未过合并为同一文案；2026-07-16/18 两个真实 Job 复现 |
-| F15 | 字幕 QA `needs_review` 经 `--acknowledge-subtitle-review` 确认并完成烧录后，`translate` stage 永久保留 `failed` 和过期错误文本（"run --acknowledge-subtitle-review"，实际已确认）；在含 PR #66 修复的 `ab28aff` 上对完整 Job 副本重跑 `continue` 仍不收口。PR #66 只覆盖语义复核确认路径，字幕 QA 确认路径是同类问题的未扫兄弟实例 | 2026-08-01 polished 真实 Job（`20260801T104038Z-5376f3bb`）复现；`recovery` 判定 complete 而 stage 行显示 failed，两轨矛盾与 F14 同族 |
+| F15 | 字幕 QA `needs_review` 经 `--acknowledge-subtitle-review` 确认并完成烧录后，`translate` stage 永久保留 `failed` 和过期错误文本（"run --acknowledge-subtitle-review"，实际已确认）；在含 PR #66 修复的 `c710a72` 上对完整 Job 副本重跑 `continue` 仍不收口。PR #66 只覆盖语义复核确认路径，字幕 QA 确认路径是同类问题的未扫兄弟实例 | 2026-08-01 polished 真实 Job（`20260801T104038Z-5376f3bb`）复现；`recovery` 判定 complete 而 stage 行显示 failed，两轨矛盾与 F14 同族 |
 
 ## 实施进度（2026-08-10 更新）
 

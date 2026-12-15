@@ -1,6 +1,6 @@
 # polished Agent 真实端到端验收
 
-日期：2026-10-11。执行代码：main / 53c77727c3283702ae58d2a3f09fdc535ae15878。结果：本样本通过；默认保持 `standard + faithful`。
+日期：2026-10-11。执行代码：main / fc13b23fb9774e0ab464682330ff6e5a4e338dea。结果：本样本通过；默认保持 `standard + faithful`。
 
 ## 样本与范围
 

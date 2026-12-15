@@ -1,7 +1,7 @@
 # BaoCut 增量调研（2026-11-01）
 
 - 调研对象：`/Users/jiangding/baocut`（Rust + Electron 开源剪辑软件），diff 区间 `7ad81ece..HEAD`（HEAD = `5d6a71ec`），共 201 个提交、2101 个文件、+110234 −5923。
-- 基准：XVT `main@bcb422b`，以 [AGENTS.md](../../AGENTS.md) 的约束与模块表、[HANDOFF.md](../../HANDOFF.md) 的待办（尤其 A2）、[上一轮调研](baocut-rescan-2026-10-23.md)（基线即 `7ad81ece`）与 [CJK 分词器评估](cjk-tokenizer-evaluation-2026-11-01.md) 为判据。
+- 基准：XVT `main@b76bc99`，以 [AGENTS.md](../../AGENTS.md) 的约束与模块表、[HANDOFF.md](../../HANDOFF.md) 的待办（尤其 A2）、[上一轮调研](baocut-rescan-2026-10-23.md)（基线即 `7ad81ece`）与 [CJK 分词器评估](cjk-tokenizer-evaluation-2026-11-01.md) 为判据。
 - 方法：Fable 5 统筹拆题与交叉核验，三个 Sonnet subagent 分簇读 diff（CLI/恢复簇、断行/cue 簇、字体簇）；翻译管线（28 行）与 providers 关键 diff 由统筹本人直接读。「值得借鉴」条目的关键 `文件:行` 由统筹用 `sed`/`rg` 二次核对。标注约定沿用分词器评估：**[实测-本人]** / **[实测-sub]** / **[代码]** / **[推断]**。
 - 只读调研：除本文件外未改动 XVT 与 BaoCut 任何文件。BaoCut 的 README、设计文档、提交标题一律不算证据。
 
