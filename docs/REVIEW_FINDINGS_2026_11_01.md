@@ -4,7 +4,7 @@
 
 ## 来源与可信度
 
-基线 `main @ 0542f93`。素材是公开视频 `https://www.youtube.com/watch?v=-OH1y7CjIew`（Claude 官方频道「Coding on the go with Claude Code」，242 秒、en-US、带 `en` 人工字幕、最高 2160p）。命令：
+基线 `main @ 077ca56`。素材是公开视频 `https://www.youtube.com/watch?v=-OH1y7CjIew`（Claude 官方频道「Coding on the go with Claude Code」，242 秒、en-US、带 `en` 人工字幕、最高 2160p）。命令：
 
 ```bash
 xvt run "<URL>" --output <DIR> --target-language zh-CN --translation-quality polished --burn

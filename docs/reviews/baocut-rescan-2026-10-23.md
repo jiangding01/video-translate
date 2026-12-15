@@ -1,7 +1,7 @@
 # BaoCut 增量调研（2026-10-23）
 
 - 调研对象：`/Users/jiangding/baocut`（Rust + Electron 开源剪辑软件），`git log --oneline --since="2026-10-21"` 的 72 个提交，diff 区间 `98f6243b^..HEAD`（HEAD = `7ad81ece`）。
-- 基准：XVT `main@5ef3290`，以 [AGENTS.md](../../AGENTS.md) 的约束与模块表、[HANDOFF.md](../../HANDOFF.md) 的现状与待办为判据。
+- 基准：XVT `main@7d83ad4`，以 [AGENTS.md](../../AGENTS.md) 的约束与模块表、[HANDOFF.md](../../HANDOFF.md) 的现状与待办为判据。
 - 方法：Fable 5.1 主会话拆题与交叉核验，三个 Sonnet subagent 分簇读 diff（导出/Jobs/协议簇、字幕渲染/字体簇、Skill/规范/校对流簇），所有「值得借鉴」条目的关键 `文件:行` 由主会话用 `rg` / `sed` 二次核对；BaoCut 的 README、设计文档、提交标题一律不算证据。
 - 只读调研：除本文件外未改动 XVT 与 BaoCut 任何文件。
 

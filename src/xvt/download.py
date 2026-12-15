@@ -457,7 +457,7 @@ def _download_compared_video(
     # 留在脏的一侧只会让整单失败。YouTube 的 SABR 实验按账号开启，Cookie 侧会**一直**
     # 报 `web_embedded ... formats have been skipped`，而匿名侧零警告、选中同一个格式，
     # 于是「严格更高画质才换」会把这类账号的每一个 YouTube 视频都卡死（2026-10-23 实测）。
-    # 匿名侧画质更低时仍然不换——那才是 5ae28e8 要防的静默降级。
+    # 匿名侧画质更低时仍然不换——那才是 8af20a2 要防的静默降级。
     clean_anonymous_tie = (
         configured.incomplete
         and not anonymous.incomplete

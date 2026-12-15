@@ -136,7 +136,7 @@ uv run --no-sync xvt --help
 
 ## 实施记录
 
-**状态：已实施**（2026-11-29，分支 `fix/t7-source-revision-guard`，基线 `f054273`）。
+**状态：已实施**（2026-11-29，分支 `fix/t7-source-revision-guard`，基线 `02493e0`）。
 
 - **改动（源码 7 个文件）**：`pipeline/common.py` 新增唯一只读谓词 `source_revisions_at_risk(job)`（经 `pipeline/__init__` re-export）；`workflow.py` 的 `continue_workflow` 在 `try` 内、E16 闸门之后命中即抛 `UserInputError`；`pipeline/transcription/resume.py` 的 `resume_job` 开头命中即拒绝；`recovery.py` 的 `source_cues is None` 块块首增加 `manual_fix` 分支（分支内先判 E16，`primary_command` 为 `xvt drop-source-revisions JOB`）；`pipeline/revision.py` 新增 `drop_source_revisions`；`cli.py` 新增命令、分发与 `_JOB_MUTATING_COMMANDS` 登记。`rebuild-source` 与 `batch-continue` 零改动。
 - **测试**：新建 `tests/test_source_revision_guard.py`（29 条）；`tests/test_workflow.py::SourceCuesRegenerationInvalidationTest` 两条改为「先放弃、再 `continue`」并保留 `regenerated=True` 哨兵；身份清单加 `source_revisions_at_risk`。

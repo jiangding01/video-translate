@@ -4,7 +4,7 @@
 
 ## 来源与可信度
 
-基线 `main @ 9166d3a`（review 执行时），由 5 个只读切面并行产出：正确性与恢复契约、安全边界、架构与可维护性、测试质量（含 19 个内存变异点）、文档漂移。复跑确认当时基线为 889 测试 + 178 子测试全绿。
+基线 `main @ efa98a5`（review 执行时），由 5 个只读切面并行产出：正确性与恢复契约、安全边界、架构与可维护性、测试质量（含 19 个内存变异点）、文档漂移。复跑确认当时基线为 889 测试 + 178 子测试全绿。
 
 可信度分三档，逐条标注：
 
@@ -28,7 +28,7 @@
 
 佐证：`pipeline/revision.py` 与 `pipeline/semantic.py` 在改写 cue 时都显式 `job.config.pop("subtitle_review_acknowledgment", None)`，说明「只绑 source checksum 不够」在那两处已被意识到，而 `invalidate_rendered_artifacts` 没做。
 
-设计决策的结论不是「在 `invalidate_rendered_artifacts` 里一并 pop」——那会改变「acknowledge 之后 continue」的现有体验。实际修法更小：**确认记录里早就存着 `report_kind` 与 `report_checksum`**（`acknowledge_subtitle_review` 自确认通道引入时的 commit `d361828` 起就一直落盘），只是 `acknowledged_review_issues` 从来没读过它们。本轮把校验侧补齐即可，落盘格式零改动，真实 Job 的存量确认记录照常有效。
+设计决策的结论不是「在 `invalidate_rendered_artifacts` 里一并 pop」——那会改变「acknowledge 之后 continue」的现有体验。实际修法更小：**确认记录里早就存着 `report_kind` 与 `report_checksum`**（`acknowledge_subtitle_review` 自确认通道引入时的 commit `9e1d355` 起就一直落盘），只是 `acknowledged_review_issues` 从来没读过它们。本轮把校验侧补齐即可，落盘格式零改动，真实 Job 的存量确认记录照常有效。
 
 已修：`pipeline/review.py` 的 `acknowledged_review_issues` 在比对 `source_cues_checksum` 之后，再要求 `report_kind` 落在 `{"translated_subtitle_qa", "subtitle_qa"}` 内、且 `record["report_checksum"]` 等于当前登记的同类报告 checksum。报告缺失时 `artifact_checksum_for` 返回 `None`，因此显式排除 `None`——否则一条写着 `report_checksum: null` 的伪造记录会因「两边都是 `None`」相等而蒙混过关。四条译文回填路径（agent / import / retranslate / semantic 收尾）共用这一个判定，一处补齐全部收口。
 
@@ -200,7 +200,7 @@ HANDOFF 里「下一步是 Phase 4c」那句已在 PR #97 修正。**剩余**：
 | B `_process_acquired_media` | 仅 `resume_remote_transcription` 在 config 缺 `source_strategy` 时到达 | 有 | 无 | ALIGN FAILED |
 | C `resume_job` 对齐分支 | 仅 `resume_job` 判 `source_strategy` 为假时进入 | 有 | 无 | ALIGN FAILED |
 
-- **B/C 对现代 Job 不可达，仅为 v0.1.x 真实历史 Job 保留，处理方式是冻结，不删除也不补齐。** 证据链：`source_strategy` 键由 d1f2b58（2026-07-25）引入、v0.2.0 才进入发布版本，v0.1.0/v0.1.1 创建的媒体 Job 均缺键；今天三个 `create_job` 调用点的 config 字面量都写键，无命令会删键；B 的唯一 src 调用点是 `resume_remote_transcription`（上游判键分流），C 的进入前提是 `resume_job` 判键为假。
+- **B/C 对现代 Job 不可达，仅为 v0.1.x 真实历史 Job 保留，处理方式是冻结，不删除也不补齐。** 证据链：`source_strategy` 键由 e2f4714（2026-07-25）引入、v0.2.0 才进入发布版本，v0.1.0/v0.1.1 创建的媒体 Job 均缺键；今天三个 `create_job` 调用点的 config 字面量都写键，无命令会删键；B 的唯一 src 调用点是 `resume_remote_transcription`（上游判键分流），C 的进入前提是 `resume_job` 判键为假。
 - **「对齐后 QA error 门只有 A 有」是刻意不对称，不是漂移。** 该门属于 v0.2.0 source-selection 特性（回落 ASR、`selection_reason`、`aligned-subtitle-qa.json`）；B/C 没有回落机制（legacy 语义），error 级 issue 并不放行：三份副本的最终 cue 都汇入同一个 `_run_source_subtitle_qa`，`complete_qa_stage` 对 error 级 fail-closed（约束 4 满足），差异只是失败归属（ALIGN vs SUBTITLE_QA）、专用报告与回落能力。
 - **三种失败记账方式的可观测结果已收敛**：三处都落 ALIGN FAILED、同文案带数值、category 同为 `workflow`、同发 `stage_failed`。A/B 的边界记账（外层 except + `current_stage`）与 C 的调用点手写 `set_stage` 是两种既定风格（HANDOFF 2026-10-18 有裁定记录），不统一。
 - **对齐侧不抽公共函数**：B/C 冻结后「防同步漂移」的收益为零（它们本就不该跟 A 的现代语义同步），抽取只会碰冻结路径。只在 B/C 加了冻结注释。
@@ -213,13 +213,13 @@ HANDOFF 里「下一步是 Phase 4c」那句已在 PR #97 修正。**剩余**：
 
 1. C 的对齐段对 `load_subtitles` / `align_source_cues` 自身抛出的异常无记账，ALIGN 可能留 RUNNING（legacy-only）。
 2. C 向 `load_subtitles` 传 `source_language` 原值，`"auto"` 不转 `None`（A/B 会转），cue 元数据会带字面量 `"auto"`（legacy-only）。
-3. ~~A 的回落分支中 `segment_transcript` 失败时 `current_stage` 已切到 SEGMENT，ALIGN 留 RUNNING（现代路径，错误路径上的 stage 终态残留，与 96d38f8 容忍 RUNNING 残留的既有口径相邻）。~~ **2026-10-20 已修**（分支 `codex/align-terminal-state-on-fallback`）。
+3. ~~A 的回落分支中 `segment_transcript` 失败时 `current_stage` 已切到 SEGMENT，ALIGN 留 RUNNING（现代路径，错误路径上的 stage 终态残留，与 f07a390 容忍 RUNNING 残留的既有口径相邻）。~~ **2026-10-20 已修**（分支 `codex/align-terminal-state-on-fallback`）。
 
    **实证复现用真实 `xvt run`**（离线替身 yt-dlp + 替身 `mlx_whisper`，xvt 本体与 `job.json` 全走真实代码）：自动策略 + 平台人工字幕（第 3 条越出媒体时长 → 候选 QA error → 选择对齐）+ 词级时间戳全为零时长的 ASR 结果。对齐照样算得出来（文本能匹配）但对齐后 QA 出 error，于是回落 ASR；`segment_transcript` 过滤零时长词后无词可分段，`not cues` 抛 `RuntimeError`。修复前 `job.json`：`align` 为 `{"status": "running", "completed_at": null, "error": null}`，`segment` 为 `{"status": "failed", "error": "transcription produced no subtitle cues"}`；终端只有 `[进行中] 对齐字幕`，没有收尾行。
 
    **修法取 (b)：在回落分支里、交棒给 SEGMENT 之前落 ALIGN 终态**，并把原先整段末尾那一行无条件的 `set_stage(ALIGN, SUCCEEDED)` 并进已有的 `if selected_kind == "aligned_subtitles":` 块（该块本就负责「采用对齐 → SEGMENT SKIPPED」的记账，`selected_kind` 在三条分支里分别是 `aligned_subtitles` / `aligned_subtitles` / `asr`，恰好互斥，不会重复记）。依据是**终态应该落在该阶段的决策完成时，而不是该决策的后果执行完之后**：对齐这一步确实完成了（算出 alignment、落盘两份产物、做出「不采用」判定），只是结果没被采用。
 
-   **否掉另外两个候选的理由。** (a)「把那行提到 if/elif/else 之前」会让强制对齐的两处 `raise`（置信度门、对齐后 QA error 门）发生在 ALIGN 已标 `succeeded` 之后，外层 except 把它覆写成 `failed`，在同一个 stage 上造出 #116 刚修过的「先完成后失败」形态（#116 的修法还只是渲染层给失败行加一句「重新进入后失败」，把这个形态重新造出来等于让那句注解去解释一个本不该出现的翻转）；且 (a) 在回落路径上的效果与 (b) 完全相同，纯粹多付一个回归。(c)「在外层 except 里补救」要在记账**边界**里加「`current_stage` 是 SEGMENT 而 ALIGN 仍 RUNNING 就一并收口」的特例，等于在失败处理器里写一条**成功**记录；而且它只修错误路径，成功路径上 ALIGN 终态仍然落得过晚，还与 96d38f8 裁定过的「except 里刻意不扫 RUNNING 的 stage」（恢复路径上可能留着上一次中断的 RUNNING）相冲突。
+   **否掉另外两个候选的理由。** (a)「把那行提到 if/elif/else 之前」会让强制对齐的两处 `raise`（置信度门、对齐后 QA error 门）发生在 ALIGN 已标 `succeeded` 之后，外层 except 把它覆写成 `failed`，在同一个 stage 上造出 #116 刚修过的「先完成后失败」形态（#116 的修法还只是渲染层给失败行加一句「重新进入后失败」，把这个形态重新造出来等于让那句注解去解释一个本不该出现的翻转）；且 (a) 在回落路径上的效果与 (b) 完全相同，纯粹多付一个回归。(c)「在外层 except 里补救」要在记账**边界**里加「`current_stage` 是 SEGMENT 而 ALIGN 仍 RUNNING 就一并收口」的特例，等于在失败处理器里写一条**成功**记录；而且它只修错误路径，成功路径上 ALIGN 终态仍然落得过晚，还与 f07a390 裁定过的「except 里刻意不扫 RUNNING 的 stage」（恢复路径上可能留着上一次中断的 RUNNING）相冲突。
 
    **用户可见变化**（故 CHANGELOG 已记）：`recovery.py` 的 `current_stage = active or failed[-1]` 优先取第一个 RUNNING/AWAITING_INPUT 的 stage，所以修复前 `xvt status --json` 的 `recovery_plan.current_stage` 是 `align`（指向一个其实已经做完的阶段），修复后是真正失败的 `segment`，`completed_stages` 多出 `align`；恢复分类仍是 `retryable`。
 
@@ -349,7 +349,7 @@ http.client.InvalidURL: nonnumeric port: 'secretpw@api.example.com'
 
 ### O1 `semantic.py` 的终态收口与问题分拣重复 — ✅ 已核验，**已修（本轮）**
 
-**(a) 三处收口的核对结果（HEAD = 583bd2e 的行号）。** 条目描述属实，但差异点与清单原文略有不同，逐处核过：
+**(a) 三处收口的核对结果（HEAD = 5dfb179 的行号）。** 条目描述属实，但差异点与清单原文略有不同，逐处核过：
 
 | 位置 | 所在函数 | 条件 | `mode` |
 | --- | --- | --- | --- |
@@ -387,7 +387,7 @@ http.client.InvalidURL: nonnumeric port: 'secretpw@api.example.com'
 
 **核实后判定「现象不成立」，未改代码（2026-10-18）**：
 
-- **「`_process_adaptive_media` 的两处对齐门裸抛、`ALIGN` 停在 `running`」—— ✗ 不成立。** 两处 `raise ValueError`（置信度门、对齐后 QA error 门）都在 `_process_adaptive_media` 自己的 `try` 内（该 `try` 早于 96d38f8 就存在），外层 `except` 用 `current_stage`（进对齐段时已置为 `ALIGN`）落 `FAILED` 并带 `error_category`。实测 `job.json` 的 `stages.align` 为 `{"status": "failed", "error": "subtitle alignment confidence is below the required threshold (0.000 < 0.550)"}` 与 `{"status": "failed", "error": "aligned subtitles failed subtitle QA with error-level issues; …"}`，两条原话一字不差；既有的 `test_low_confidence_subtitle_alignment_fails_with_report` 与 `test_forced_alignment_rejects_error_level_post_alignment_qa` 已各钉住一处。`_process_acquired_media` 的那份对齐门同样在它自己的 `try` 内。**因此没有在调用点补 `set_stage`**：那会与外层边界重复记账，且外层的 `if … is not FAILED` 会让新加的那行成为实际生效的唯一一处，等于把失败归属从边界挪回调用点，与约束 5「记账在边界集中做」的方向相反。
+- **「`_process_adaptive_media` 的两处对齐门裸抛、`ALIGN` 停在 `running`」—— ✗ 不成立。** 两处 `raise ValueError`（置信度门、对齐后 QA error 门）都在 `_process_adaptive_media` 自己的 `try` 内（该 `try` 早于 f07a390 就存在），外层 `except` 用 `current_stage`（进对齐段时已置为 `ALIGN`）落 `FAILED` 并带 `error_category`。实测 `job.json` 的 `stages.align` 为 `{"status": "failed", "error": "subtitle alignment confidence is below the required threshold (0.000 < 0.550)"}` 与 `{"status": "failed", "error": "aligned subtitles failed subtitle QA with error-level issues; …"}`，两条原话一字不差；既有的 `test_low_confidence_subtitle_alignment_fails_with_report` 与 `test_forced_alignment_rejects_error_level_post_alignment_qa` 已各钉住一处。`_process_acquired_media` 的那份对齐门同样在它自己的 `try` 内。**因此没有在调用点补 `set_stage`**：那会与外层边界重复记账，且外层的 `if … is not FAILED` 会让新加的那行成为实际生效的唯一一处，等于把失败归属从边界挪回调用点，与约束 5「记账在边界集中做」的方向相反。
 - **真实存在的相关漂移 —— 已修（2026-10-18）**：`resume_job` 自己那份置信度门写的是 `error="subtitle alignment confidence is below the required threshold"`，**不带数值**，与自适应路径经边界写出的带数值文本不一致 —— 弱的是 `resume` 这一侧，不是自适应侧。已把它改成与自适应路径逐字同构的 `"… threshold ({confidence:.3f} < {minimum:.3f})"`。**`error_category` 那半句是误判，刻意没动**：`error_category(error)` 的实现是 `getattr(error, "category", "workflow")`，裸 `ValueError` 没有 `.category` 属性，返回的正是 `set_stage` 的默认值 `"workflow"`；自适应侧传 `error_category(error)` 与 `resume` 侧不传，落盘与事件里的 category **完全相同**。补一个 no-op 参数只会让读代码的人以为两侧原本不同。
 - **对齐后 QA 报告（`aligned_report`）从不落盘 —— ✅ 已核验，已修（2026-10-20）。** 这是原始「P3 邻接」条目真正说的事（不是上面那条已证伪的 stage 归属）：`_process_adaptive_media:565` 算出 `aligned_report = check_subtitles(...)` 后只用它做分支判定（`:572` 的 `alignment_accepted`、`:585` 的强制对齐 QA 门），**从不写盘、不登记 artifact**。于是强制对齐被 QA error 门拒绝时，`job.json` 里只有一句「aligned subtitles failed subtitle QA with error-level issues」，**没有任何产物说明是哪些 cue 的哪些 issue**，用户要么重跑一遍要么自己猜。回落 ASR 的那一支相对好些（`selection_reason` 记了 `alignment_post_qa_failed`），所以缺口集中在 `--align-subtitles` 强制路径。**原条目当时写的「为什么不顺手修」仍然成立，这一轮是把那份成本付掉**：按约束 7 同步了 artifact kind 枚举、`artifacts.py` 的派生依赖图与失效闭包、checksum 登记和 JSONL 事件，没有走「只往错误文本里塞几个 issue 码」的半修。
 
@@ -555,7 +555,7 @@ http.client.InvalidURL: nonnumeric port: 'secretpw@api.example.com'
 
 `tests/test_pipeline_imports.py::_intra_package_target` 原先在第一个匹配上就 `return`，
 且只认 `startswith("xvt.pipeline.")`（带尾点）。在 `transcription/shared.py` 里逐条注入下面
-六种写法、拿**拆包后未修的那版守卫**（`7648254`）跑 `tests/test_pipeline_imports.py`，结果是
+六种写法、拿**拆包后未修的那版守卫**（`9c53026`）跑 `tests/test_pipeline_imports.py`，结果是
 **五种守卫全绿（静默漏判），第六种会红但归因错**——不是六种全绿：
 
 | 写法 | 未修版守卫的实际表现 | `ruff` 是否兜住 |
@@ -687,7 +687,7 @@ provenance 闸门不可省。拆包后其中两条（原 `pipeline/transcription
 ## 未验证（△ 低置信，动手前先复现）
 
 - ~~局部重译回填内容与原文逐字相同时，残留 manifest 可能造成一次误报等待。~~ **○ 已实测证伪（2026-10-20），零代码改动。** 真实 CLI 跑完整条链路（纯字幕 + `--provider agent`，零网络零 API）：`retranslate-cues --cue N --provider agent` → 回填一份与现有译文**逐字相同**的内容 → `apply-cue-retranslation`。静态推断的前半对了——残留 `cue_retranslation_batches` 确实仍登记且 checksum 有效，`translated_cues` 的 checksum 也确实逐字不变（实测 `3f4a41da…` 前后相同），所以 `cue_retranslation_waiting` 的第三、四条件**都仍然成立**。但结论错了：第一条件独自就够。`apply-cue-retranslation` 经 `finalize_translation` 把 `TRANSLATE` 置 `succeeded`，谓词立即判否。两种路径都验了——普通路径 QA 通过，`status` 给 `complete`、`continue` 正常收敛（退出码 0）；术语死锁路径（相同译文仍违反术语表、`SUBTITLE_QA` 仍 `failed`）给 `manual_fix` + `retranslate-cues --cue 3`，`advance_steps` 为空。**两种都不是等待**，没有误报。谓词 docstring 里「三者任一都足以让谓词判否」这句本来就覆盖了这一情形，本条属于读 docstring 时漏看了条件一。
-- ~~`workflow.py` 注释里描述的「`target_language` 为 None 的补翻」路径疑似不可达。~~ **○ 已实测确认不可达（2026-10-20）；但那是过期注释，不是死码，已只改注释。** 分支本体（`_advance_workflow` 里的 `waiting_step == "await_cue_retranslation"`）**是活的**：普通带目标语言的 Job 实测会走到它（`status` 报 `steps: await_cue_retranslation`），删掉会让局部重译等待落进下面那条被 `goals.needs_translation` 守卫的分支，被报成 `translation requires Agent input` 并给出整轮等待的产物清单——message 与 artifact 集合都错。不可达的是注释给出的**理由**：`run` 一定会落 `config.workflow`（实测不给 `--target-language` 时也写，只是 `target_language: null`），而 `run_translation` / `prepare_agent_translation` 都以 `target language must match the persisted workflow goal` 拒绝目标语言与快照不符的调用（实测退出码 2），所以这种 Job 永远拿不到 `translated_cues`，`retranslate-cues` 自己也以 `job has no translated_cues artifact` 退出（退出码 2）。`workflow_goals` 的 `needs_translation` 就是 `bool(config.target_language)`，因此当前可达的 Job 上「首步是 `await_cue_retranslation`」与 `needs_translation` 同真同假，这条分支与上面 `waiting_step` 里 `or first_step == "await_cue_retranslation"` 的放宽都不再需要那个理由。考古：阻挡该场景的守卫落在 `d6ee9c7`（2026-07-26），注释写于 `37e476b`（2026-08-29）——**写下时就已经过期**。处理方式按「确认不可达才删」的纪律选了保守的一侧：保留两处代码（它们挡的是 message/artifact 差异），把注释改成说明真实理由并显式记下那个场景今天不成立。
+- ~~`workflow.py` 注释里描述的「`target_language` 为 None 的补翻」路径疑似不可达。~~ **○ 已实测确认不可达（2026-10-20）；但那是过期注释，不是死码，已只改注释。** 分支本体（`_advance_workflow` 里的 `waiting_step == "await_cue_retranslation"`）**是活的**：普通带目标语言的 Job 实测会走到它（`status` 报 `steps: await_cue_retranslation`），删掉会让局部重译等待落进下面那条被 `goals.needs_translation` 守卫的分支，被报成 `translation requires Agent input` 并给出整轮等待的产物清单——message 与 artifact 集合都错。不可达的是注释给出的**理由**：`run` 一定会落 `config.workflow`（实测不给 `--target-language` 时也写，只是 `target_language: null`），而 `run_translation` / `prepare_agent_translation` 都以 `target language must match the persisted workflow goal` 拒绝目标语言与快照不符的调用（实测退出码 2），所以这种 Job 永远拿不到 `translated_cues`，`retranslate-cues` 自己也以 `job has no translated_cues artifact` 退出（退出码 2）。`workflow_goals` 的 `needs_translation` 就是 `bool(config.target_language)`，因此当前可达的 Job 上「首步是 `await_cue_retranslation`」与 `needs_translation` 同真同假，这条分支与上面 `waiting_step` 里 `or first_step == "await_cue_retranslation"` 的放宽都不再需要那个理由。考古：阻挡该场景的守卫落在 `51b4e28`（2026-07-26），注释写于 `44f4f9c`（2026-08-29）——**写下时就已经过期**。处理方式按「确认不可达才删」的纪律选了保守的一侧：保留两处代码（它们挡的是 message/artifact 差异），把注释改成说明真实理由并显式记下那个场景今天不成立。
 - ~~yt-dlp 的 ProxyError 消息若带不含 scheme 的 `/videoplayback?sig=...`，脱敏可能不命中。~~ **○ 已实测证实（2026-10-18），✅ 已修（2026-10-20，分支 `codex/redact-schemeless-query`）。** 原状：`redact_text("unable to download video data: /videoplayback?sig=SECRETSIG123&id=abc")` 原样返回；`HTTPSConnectionPool(host='r1.googlevideo.com', port=443): /videoplayback?sig=SECRET&key=yt6` 与协议相对形式 `//host/videoplayback?sig=...` 同样不命中。根因与 O3 同类：`_URL_PATTERN` 要求 `https?://`，`_USERINFO_PATTERN` 要求 `scheme://`，不带 scheme 的路径 + query 两条都够不着。
 
   **2026-10-18 不修的理由已被推翻，但推翻的是口径而不是风险评估。** 当时的判断（「要兜住它就得对不含 scheme 的 `路径?query` 整体脱敏，而 `?k=v` 在 ffmpeg 滤镜串、yt-dlp 格式选择器和普通散文里都出现，误伤面大一个量级」）在**宽口径**下完全成立；被忽略的是仓库里已经有一个策展匹配器可以把口径收窄得多——`_is_sensitive_query_key` 的三层判定（精确名单 → 子串 → 分段整词），它的 docstring 写明分层目的就是在「漏掉新签名方案」与「误伤正常参数」之间取舍。
